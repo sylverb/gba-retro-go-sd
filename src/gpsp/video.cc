@@ -20,6 +20,7 @@
 
 extern "C" {
   #include "common.h"
+  #include "gba_prof.h"
 }
 
 u16* gba_screen_pixels = NULL;
@@ -220,7 +221,45 @@ static inline void rend_part_tile_Nbpp(u32 bg_comb, u32 px_comb,
   }
 }
 
+// One pixel of a full tile (render_tile_Nbpp): pal is the 256-colour palette
+// (8bpp) or the tile's 16-colour sub-palette (4bpp), flg the combine flags.
+template<typename dtype, rendtype rdtype, bool isbase>
+static inline void tile_pixel(dtype *dest_ptr, u32 pval, const u16 *pal,
+  u32 flg, u32 bg_comb, u16 bgcolor
+) {
+  if (pval) {
+    if (rdtype == FULLCOLOR)
+      *dest_ptr = pal[pval];
+    else if (rdtype == INDXCOLOR)
+      *dest_ptr = pval | flg;  // Add combine flags
+    else if (rdtype == STCKCOLOR)
+      *dest_ptr = pval | flg | ((isbase ? bg_comb : *dest_ptr) << 16);
+  }
+  else if (isbase) {
+    *dest_ptr = (rdtype == FULLCOLOR) ? bgcolor : 0 | bg_comb;
+  }
+}
+
 // Same as above, but optimized for full tiles. Skip comments here.
+//
+// GCC: the hot cases get their pixel loops unrolled (TILE_LOOP), so a pixel
+// is a fixed bit-field extract instead of a variable shift, a counter and a
+// loop branch: at -O2 (video.o) GCC kept them as loops, ~8 instructions a
+// pixel. They are the 16-bit full-colour instances (the plain text layers of
+// nearly every game, the hottest renderer code on the device: Tony Hawk's
+// 8bpp layers) and the 32-bit indexed/stacked ones (any screen with blending
+// or a brightness fade: 31% of the text pixels of a 150-game set's first
+// minute). The 16-bit indexed ones keep the loops (3%). The unrolled 32-bit
+// instances (~+30%) fit in the padding before the RAM_EMU pin
+// (ld/gba_core.ld); re-check the layout if their sizes change.
+#define TILE_LOOP(n, ...)  /* variadic: the body carries commas */          \
+  if ((rdtype == FULLCOLOR && sizeof(dtype) == 2) || sizeof(dtype) == 4) {    \
+    _Pragma("GCC unroll 8")                                                   \
+    for (u32 i = 0; i < (n); i++) { __VA_ARGS__; }                            \
+  } else {                                                                    \
+    for (u32 i = 0; i < (n); i++) { __VA_ARGS__; }                            \
+  }
+
 template<typename dtype, rendtype rdtype, bool is8bpp, bool isbase, bool hflip>
 static inline void render_tile_Nbpp(
   u32 bg_comb, u32 px_comb, dtype *dest_ptr, u16 tile,
@@ -233,27 +272,14 @@ static inline void render_tile_Nbpp(
     tile_ptr += vertical_pixel_flip;
 
   if (is8bpp) {
-    for (u32 j = 0; j < 2; j++) {
+    for (u32 j = 0; j < 2; j++, dest_ptr += 4) {
       u32 tilepix = eswap32(((u32*)tile_ptr)[hflip ? 1-j : j]);
       if (tilepix) {
-        for (u32 i = 0; i < 4; i++, dest_ptr++) {
-          u8 pval = hflip ? (tilepix >> (24 - i*8)) : (tilepix >> (i*8));
-          if (pval) {
-            if (rdtype == FULLCOLOR)
-              *dest_ptr = paltbl[pval];
-            else if (rdtype == INDXCOLOR)
-              *dest_ptr = pval | px_comb;  // Add combine flags
-            else if (rdtype == STCKCOLOR)
-              *dest_ptr = pval | px_comb | ((isbase ? bg_comb : *dest_ptr) << 16);
-          }
-          else if (isbase) {
-            *dest_ptr = (rdtype == FULLCOLOR) ? bgcolor : 0 | bg_comb;
-          }
-        }
-      } else {
-        for (u32 i = 0; i < 4; i++, dest_ptr++)
-          if (isbase)
-            *dest_ptr = (rdtype == FULLCOLOR) ? bgcolor : 0 | bg_comb;
+        TILE_LOOP(4, tile_pixel<dtype, rdtype, isbase>(&dest_ptr[i],
+          (u8)(hflip ? (tilepix >> (24 - i*8)) : (tilepix >> (i*8))),
+          paltbl, px_comb, bg_comb, bgcolor))
+      } else if (isbase) {
+        TILE_LOOP(4, dest_ptr[i] = (rdtype == FULLCOLOR) ? bgcolor : 0 | bg_comb)
       }
     }
   } else {
@@ -262,28 +288,15 @@ static inline void render_tile_Nbpp(
       u16 tilepal = (tile >> 12) << 4;
       u16 pxflg = px_comb | tilepal;
       const u16 *subpal = &paltbl[tilepal];
-      for (u32 i = 0; i < 8; i++, dest_ptr++) {
-        u8 pval = (hflip ? (tilepix >> ((7-i)*4)) : (tilepix >> (i*4))) & 0xF;
-        if (pval) {
-          if (rdtype == FULLCOLOR)
-            *dest_ptr = subpal[pval];
-          else if (rdtype == INDXCOLOR)
-            *dest_ptr = pxflg | pval;
-          else if (rdtype == STCKCOLOR)
-            *dest_ptr = pxflg | pval | ((isbase ? bg_comb : *dest_ptr) << 16);
-        }
-        else if (isbase) {
-          *dest_ptr = (rdtype == FULLCOLOR) ? bgcolor : 0 | bg_comb;
-        }
-      }
+      TILE_LOOP(8, tile_pixel<dtype, rdtype, isbase>(&dest_ptr[i],
+        (hflip ? (tilepix >> ((7-i)*4)) : (tilepix >> (i*4))) & 0xF,
+        subpal, pxflg, bg_comb, bgcolor))
     } else if (isbase) {
       // In this case we simply fill the pixels with background pixels
-      for (u32 i = 0; i < 8; i++, dest_ptr++)
-        *dest_ptr = (rdtype == FULLCOLOR) ? bgcolor : 0 | bg_comb;
+      TILE_LOOP(8, dest_ptr[i] = (rdtype == FULLCOLOR) ? bgcolor : 0 | bg_comb)
     }
   }
 }
-
 
 template<typename stype, rendtype rdtype, bool isbase, bool is8bpp>
 static void render_scanline_text_fast(u32 layer,
@@ -554,10 +567,34 @@ static void render_scanline_text_mosaic(u32 layer,
   }
 }
 
+#ifdef GBA_RENDER_CENSUS
+/* Host-only (HOST_EXTRA_DEFS=-DGBA_RENDER_CENSUS): pixels drawn by each text
+ * renderer instance [32-bit buffer][rendtype][isbase], printed at exit, so a
+ * set of games shows which instances carry the drawing. */
+#include <stdio.h>
+#include <stdlib.h>
+static unsigned long long rc_pix[2][4][2];
+static bool rc_reg;   /* one dump, not one per instance */
+static void rc_dump(void)
+{
+  static const char *rn[4] = {"FULLCOLOR", "INDXCOLOR", "STCKCOLOR", "PIXCOPY"};
+  for (int d = 0; d < 2; d++)
+    for (int r = 0; r < 4; r++)
+      for (int b = 0; b < 2; b++)
+        if (rc_pix[d][r][b])
+          printf("RCENSUS text<%s,%s,%s> pix=%llu frames=%u\n", d ? "u32" : "u16", rn[r],
+                 b ? "base" : "over", rc_pix[d][r][b], (unsigned)frame_counter);
+}
+#endif
+
 template<typename stype, rendtype rdtype, bool isbase>
 static void render_scanline_text(u32 layer,
  u32 start, u32 end, void *scanline, const u16 * paltbl)
 {
+#ifdef GBA_RENDER_CENSUS
+  { if (!rc_reg) { rc_reg = true; atexit(rc_dump); }
+    rc_pix[sizeof(stype) == 4][rdtype & 3][isbase] += end - start; }
+#endif
   // Tile mode has 4 and 8 bpp modes.
   u32 bg_control = read_ioreg(REG_BGxCNT(layer));
   bool is8bpp = (read_ioreg(REG_BGxCNT(layer)) & 0x80);
@@ -633,6 +670,152 @@ typedef void (*affine_render_function) (
   u32 map_size, const u8 *tile_base, void *dst_ptr,
   const u16* pal);
 
+/* A rotated layer's walk (no mosaic): its start, steps and what the
+ * per-pixel lookup reads, in one struct (affine_rot_run's arguments past
+ * the fourth would be on the stack, reloaded every pixel). */
+struct aff_walk {
+  s32 sx, sy, dx, dy;         // 24.8 map coordinates of the first pixel, steps
+  const u8 *tile_base, *map_base;
+  const u16 *pal;
+  u32 pitch;                  // log2 of the map's tiles a row
+  u32 cmask;                  // wrap: the map's cells a row - 1
+  u32 bg_comb, px_comb;
+};
+
+/* n pixels of a rotated layer, all inside the map (or wrapped). The map is
+ * read once per 8x8 cell the walk enters; a pixel is then one byte of that
+ * cell's tile (lookup_pix_8bpp's arithmetic, on the 24.8 coordinates: cell
+ * sx >> 11, in the tile (sx >> 8) & 7). A scaled-up layer stays in a cell
+ * for several pixels (Mario Golf: Advance Tour's field: 92%).
+ * GCC: noinline, noipa: its own registers, and w a pointer (scalarised by
+ * IPA-SRA its fields were stack arguments again). */
+template <typename dtype, rendtype rdtype, bool isbase, bool wrap>
+__attribute__((noinline, noipa))
+static void affine_rot_run(dtype *dst, u32 n, const struct aff_walk *w)
+{
+  dtype *const end = dst + n;
+  const u16 *const pal = w->pal;
+  const u8 *tp = NULL;
+  s32 sx = w->sx, sy = w->sy;
+  const s32 dx = w->dx, dy = w->dy;
+  u32 cell = ~0u;             // the cell read last: none yet
+  do {
+    u32 cx = (u32)(sx >> 11), cy = (u32)(sy >> 11);
+    if (wrap) {
+      cx &= w->cmask;
+      cy &= w->cmask;
+    }
+    u32 k = cx | (cy << 16);
+    if (k != cell) {          // another cell: its tile from the map
+      cell = k;
+      tp = &w->tile_base[w->map_base[cx + (cy << w->pitch)] * tile_size_8bpp];
+    }
+    rend_pix_8bpp<dtype, rdtype, isbase>(
+      dst, tp[((u32)(sx >> 8) & 7) | ((u32)(sy >> 5) & 0x38)], w->bg_comb, w->px_comb, pal);
+    sx += dx;
+    sy += dy;
+  } while (++dst != end);
+}
+
+/* n pixels of a wrapping layer at 1:1 (dx 1.0, no rotation): the walk's
+ * pixel i is map pixel (sx >> 8) + i on map row sy >> 8 (a whole step
+ * leaves the fraction alone), so the map is read once per 8 pixels and
+ * a tile's row is 8 consecutive bytes. lookup_pix_8bpp's arithmetic as in
+ * affine_rot_run. Tony Hawk's Pro Skater 2 draws its two layers so.
+ * GCC: noinline, noipa as affine_rot_run. The plain-colour base layer's
+ * pixel is pal[value] either way (a transparent 0 draws pal[0]): written
+ * as one store, GCC kept rend_pix_8bpp's test and branch per pixel. */
+#define AFF_PIX(d, v)                                                   \
+  do {                                                                  \
+    if (rdtype == FULLCOLOR && isbase)                                  \
+      *(d) = pal[(v)];                                                  \
+    else                                                                \
+      rend_pix_8bpp<dtype, rdtype, isbase>((d), (v), bg, pc, pal);      \
+  } while (0)
+template <typename dtype, rendtype rdtype, bool isbase>
+__attribute__((noinline, noipa))
+static void affine_unscaled_run(dtype *dst, u32 n, const struct aff_walk *w)
+{
+  dtype *const end = dst + n;
+  const u16 *const pal = w->pal;
+  const u32 bg = w->bg_comb, pc = w->px_comb, cmask = w->cmask;
+  const u8 *const mrow = w->map_base + ((((u32)(w->sy >> 11)) & cmask) << w->pitch);
+  const u8 *const trow = w->tile_base + ((u32)(w->sy >> 5) & 0x38);
+  u32 x = (u32)(w->sx >> 8);
+  u32 o = x & 7;
+  if (o) {                    // the first tile's last 8 - o pixels
+    const u8 *tp = trow + mrow[(x >> 3) & cmask] * tile_size_8bpp;
+    x += 8 - o;
+    do
+      AFF_PIX(dst, tp[o]);
+    while (++dst != end && ++o < 8);
+  }
+  while ((u32)(end - dst) >= 8) {
+    const u8 *tp = trow + mrow[(x >> 3) & cmask] * tile_size_8bpp;
+    AFF_PIX(&dst[0], tp[0]);
+    AFF_PIX(&dst[1], tp[1]);
+    AFF_PIX(&dst[2], tp[2]);
+    AFF_PIX(&dst[3], tp[3]);
+    AFF_PIX(&dst[4], tp[4]);
+    AFF_PIX(&dst[5], tp[5]);
+    AFF_PIX(&dst[6], tp[6]);
+    AFF_PIX(&dst[7], tp[7]);
+    dst += 8;
+    x += 8;
+  }
+  if (dst != end) {           // the last tile's first pixels
+    const u8 *tp = trow + mrow[(x >> 3) & cmask] * tile_size_8bpp;
+    do
+      AFF_PIX(dst, *tp++);
+    while (++dst != end);
+  }
+}
+#undef AFF_PIX
+
+/* The pixels t of [0, cnt) with 0 <= s + t * d < w, one axis of a line's
+ * walk, intersected with [*lo, *hi): exactly the pixels whose coordinate
+ * (s + t * d) >> 8 the per-pixel test finds inside a w >> 8 map. 32-bit:
+ * |s| < 2^28, |d| < 2^15, w <= 2^18. */
+static inline void affine_axis_span(s32 s, s32 d, s32 w, u32 *lo, u32 *hi)
+{
+  u32 l = 0, h = *hi;
+  if (d == 0) {
+    if (s < 0 || s >= w)
+      h = 0;
+  } else if (d > 0) {
+    if (s < 0)
+      l = (u32)(-s + d - 1) / (u32)d;         // the first t with s + t*d >= 0
+    u32 e = s >= w ? 0 : (u32)(w - s + d - 1) / (u32)d;   // ... >= w
+    if (e < h)
+      h = e;
+  } else {
+    u32 nd = (u32)-d;
+    if (s >= w)
+      l = (u32)(s - w + (s32)nd) / nd;        // the first t with s + t*d < w
+    u32 e = s < 0 ? 0 : (u32)s / nd + 1;      // ... with s + t*d < 0
+    if (e < h)
+      h = e;
+  }
+  if (l > *lo)
+    *lo = l;
+  *hi = h;
+}
+
+/* A non-wrapping rotated layer's line: the pixels [*lo, *hi) of cnt on the
+ * map (*lo == *hi == cnt: none). Once per line and layer; one copy for
+ * every renderer instance. */
+__attribute__((noinline))
+static void affine_line_span(s32 sx, s32 sy, s32 dx, s32 dy, s32 w, u32 cnt,
+                             u32 *lo, u32 *hi)
+{
+  *lo = 0;
+  *hi = cnt;
+  affine_axis_span(sx, dx, w, lo, hi);
+  affine_axis_span(sy, dy, w, lo, hi);
+  if (*hi <= *lo)
+    *lo = *hi = cnt;
+}
+
 // Affine background rendering logic.
 // wrap extends the background infinitely, otherwise transparent/backdrop fill
 // rotate indicates if there's any rotation (optimized version for no-rotation)
@@ -660,6 +843,46 @@ static inline void render_affine_background(
 
   // Horizontal mosaic effect.
   const u32 mosh = (mosaic ? (read_ioreg(REG_MOSAIC)) & 0xF : 0) + 1;
+
+  // Unrotated, wrapping, no mosaic: at 1:1 a tile row at a time
+  // (affine_unscaled_run), scaled a cell at a time (affine_rot_run).
+  if (wrap && !rotate && !mosaic) {
+    struct aff_walk wk = { source_x, source_y, dx, dy, tile_base, map_base, pal,
+                           map_size + 4, (width_height >> 3) - 1, bg_comb, px_comb };
+    if (cnt) {
+      if (dx == 256)
+        affine_unscaled_run<dtype, rdtype, isbase>(dst_ptr, cnt, &wk);
+      else
+        affine_rot_run<dtype, rdtype, isbase, true>(dst_ptr, cnt, &wk);
+    }
+    return;
+  }
+
+  // Rotated, no mosaic: the map's span of the line computed, then walked
+  // a cell at a time (affine_rot_run); the backdrop around it as below.
+  if (rotate && !mosaic) {
+    struct aff_walk wk = { source_x, source_y, dx, dy, tile_base, map_base, pal,
+                           map_size + 4, (width_height >> 3) - 1, bg_comb, px_comb };
+    if (wrap) {
+      if (cnt)
+        affine_rot_run<dtype, rdtype, isbase, true>(dst_ptr, cnt, &wk);
+      return;
+    }
+    u32 lo, hi;
+    affine_line_span(source_x, source_y, dx, dy, (s32)(width_height << 8), cnt, &lo, &hi);
+    if (isbase)
+      for (u32 i = 0; i < lo; i++)
+        render_bdrop_pixel_8bpp<dtype, rdtype>(&dst_ptr[i], bg_comb, pal[0]);
+    if (hi > lo) {
+      wk.sx += (s32)lo * dx;
+      wk.sy += (s32)lo * dy;
+      affine_rot_run<dtype, rdtype, isbase, false>(&dst_ptr[lo], hi - lo, &wk);
+    }
+    if (isbase)
+      for (u32 i = hi; i < cnt; i++)
+        render_bdrop_pixel_8bpp<dtype, rdtype>(&dst_ptr[i], bg_comb, pal[0]);
+    return;
+  }
 
   if (wrap) {
     // In wrap mode the entire space is covered, since it "wraps" at the edges
@@ -996,21 +1219,45 @@ static const u8 obj_dim_table[3][4][2] = {
   { {8, 16}, {8, 32}, {16, 32}, {32, 64} }
 };
 
-/* One slot per OAM entry per priority per line. That is 100KB, which a console
- * with a megabyte of RAM will not miss and a microcontroller very much will.
- *
- * The list is only ever filled up to the hardware's per-line OBJ cycle budget,
- * so a smaller bound costs nothing until a line genuinely asks for more sprites
- * than the bound allows — and then it drops the last ones, which is what the
- * hardware does too. It is a *bound*, though, and the fill loop below never
- * checked it: at [128] it was safe only because there are 128 OAM entries.
- * Anything smaller needs the check, so the check is now there. */
-#ifndef OBJ_PER_LINE_MAX
-#define OBJ_PER_LINE_MAX 128
-#endif
-static u8 obj_priority_list[5][160][OBJ_PER_LINE_MAX];
-static u8 obj_priority_count[5][160];
+/* The sprites on each line: a chain per priority (0-3; 4 the OBJ window),
+ * in the order the renderers draw them (back to front, OAM 127 to 0).
+ * order_obj pushes each sprite on the front of its priority's chain as it
+ * walks OAM 0 to 127: per sprite and line one load and two stores, as the
+ * former per-priority lists cost, and no bound but the hardware's own (its
+ * per-line OBJ cycle budget, applied in order_obj). A renderer follows one
+ * priority's chain and visits none of the others' sprites; nothing sorts.
+ * (gpSP kept a list per priority, 128 deep: 100 KB. This core had cut that
+ * to 32 deep, which dropped sprites the hardware draws: Kingdom Hearts:
+ * Chain of Memories' portrait under two lines of text, 2026-11-20; 23 of
+ * 149 games go past 32, tools/gba_objmax_census.sh.)
+ *   head  each priority's first sprite on the line, OBJ_NONE for none
+ *   next  per line, the sprite after this one in its chain
+ * ld/layout: pad keeps the former per-priority lists' and counts' 26,400
+ * bytes, so nothing behind them in .bss moves. */
+#define OBJ_NONE 0xFF
+static struct {
+  u8 head[5][160];
+  u8 next[160][128];
+  u8 pad[26400 - 5 * 160 - 160 * 128];
+} obj_lines;
+/* a priority's sprites on the line: any? */
+#define obj_line_has(priority, row) (obj_lines.head[priority][row] != OBJ_NONE)
 static u8 obj_alpha_count[160];
+// the rows the lists hold (obj_rows_from..159) and the mode and sprite limit
+// they were built with (update_scanline)
+#ifndef HOST_BUILD
+#define VIDEO_TAIL_BSS __attribute__((section(".gba_tail_bss")))   /* no .bss shift */
+#else
+#define VIDEO_TAIL_BSS
+#endif
+static u32 obj_rows_from VIDEO_TAIL_BSS, obj_build_mode VIDEO_TAIL_BSS;
+static u16 obj_build_maxcyc VIDEO_TAIL_BSS;
+// ...up to obj_rows_to; the rows a build covers (OBJ_BAND for a game that
+// rewrites OAM during the frame, else to the bottom) and the frame's OAM builds
+#ifndef OBJ_BAND
+#define OBJ_BAND 16
+#endif
+static u8 obj_rows_to VIDEO_TAIL_BSS, obj_band VIDEO_TAIL_BSS, obj_builds VIDEO_TAIL_BSS;
 
 typedef struct {
   s32 obj_x, obj_y;
@@ -1481,14 +1728,12 @@ void render_scanline_objs(
 ) {
   stype *scanline = (stype*)raw_ptr;
   s32 vcount = read_ioreg(REG_VCOUNT);
-  s32 objn;
-  u32 objcnt = obj_priority_count[priority][vcount];
-  u8 *objlist = obj_priority_list[priority][vcount];
+  const u8 *next = obj_lines.next[vcount];
 
-  // Render all the visible objects for this priority (back to front)
-  for (objn = objcnt-1; objn >= 0; objn--) {
-    // Objects in the list are pre-filtered and sorted in the appropriate order
-    u32 objoff = objlist[objn];
+  // Render all the visible objects for this priority (back to front): its
+  // chain, pre-filtered and in the drawing order
+  for (u32 objoff = obj_lines.head[priority][vcount]; objoff != OBJ_NONE;
+       objoff = next[objoff]) {
     const t_oam *oamentry = &((t_oam*)oam_ram)[objoff];
 
     u16 obj_attr0 = eswap16(oamentry->attr0);
@@ -1564,25 +1809,67 @@ void render_scanline_objs(
 }
 
 
+#ifdef HOST_BUILD
+/* GBA_OBJMAX=1: the most sprites one priority (and the OBJ window) puts on
+ * one line, each time it grows (tools/gba_objmax_census.sh). Distinct
+ * sprites only: entries copied over each other (a zeroed table: 128 of tile
+ * 0 at 0,0) draw as one. */
+static void obj_census(u32 first_row, u32 end_row)
+{
+  static int on = -1;
+  static u32 mx, mw;
+  extern unsigned host_frame_no;
+  if (on < 0)
+    on = getenv("GBA_OBJMAX") != NULL;
+  if (!on)
+    return;
+  const u16 *oam = (const u16 *)oam_ram;
+  for (u32 row = first_row; row < end_row; row++) {
+    u32 d[5];
+    for (u32 p = 0; p < 5; p++) {
+      u8 seen[128];
+      u32 n = 0;
+      d[p] = 0;
+      for (u32 o = obj_lines.head[p][row]; o != OBJ_NONE; o = obj_lines.next[row][o]) {
+        u32 dup = 0;
+        for (u32 j = 0; j < n && !dup; j++) {
+          u32 q = seen[j];
+          dup = oam[q * 4] == oam[o * 4] && oam[q * 4 + 1] == oam[o * 4 + 1] &&
+                oam[q * 4 + 2] == oam[o * 4 + 2];
+        }
+        seen[n++] = o;
+        d[p] += !dup;
+      }
+    }
+    u32 m = d[0];
+    for (u32 p = 1; p < 4; p++)
+      if (d[p] > m) m = d[p];
+    if (m > mx || d[4] > mw) {
+      mx = m > mx ? m : mx;
+      mw = d[4] > mw ? d[4] : mw;
+      printf("OBJMAX prio=%u win=%u line=%u frame=%u\n", mx, mw, row, host_frame_no);
+    }
+  }
+}
+#endif
+
 // Goes through the object list in the OAM (from #127 to #0) and adds objects
 // into a sorted list by priority for the current row.
 // Invisible objects are discarded. ST-objects are flagged. Cycle counting is
 // performed to discard excessive objects (to match HW capabilities).
-static void order_obj(u32 video_mode)
+// Only rows [first_row, end_row): each row's list depends on that row alone,
+// so a range comes out as it would in a build of all 160 (see update_scanline).
+static void order_obj(u32 video_mode, u32 first_row, u32 end_row, u16 max_rend_cycles)
 {
   u32 obj_num;
   u32 row;
   t_oam *oam_base = (t_oam*)oam_ram;
   u16 rend_cycles[160];
 
-  bool hblank_free = read_ioreg(REG_DISPCNT) & 0x20;
-  u16 max_rend_cycles = !sprite_limit ? REND_CYC_MAX :
-                         hblank_free  ? REND_CYC_REDUCED :
-                                        REND_CYC_SCANLINE;
-
-  memset(obj_priority_count, 0, sizeof(obj_priority_count));
-  memset(obj_alpha_count, 0, sizeof(obj_alpha_count));
-  memset(rend_cycles, 0, sizeof(rend_cycles));
+  for (u32 p = 0; p < 5; p++)
+    memset(&obj_lines.head[p][first_row], OBJ_NONE, end_row - first_row);
+  memset(&obj_alpha_count[first_row], 0, end_row - first_row);
+  memset(&rend_cycles[first_row], 0, (end_row - first_row) * sizeof(rend_cycles[0]));
 
   for(obj_num = 0; obj_num < 128; obj_num++)
   {
@@ -1631,9 +1918,9 @@ static void order_obj(u32 video_mode)
       {
         u32 obj_priority = (obj_attr2 >> 10) & 0x03;
         bool is_affine = obj_attr0 & 0x100;
-        // Clip Y coord and height to the 0..159 interval
-        u32 starty = MAX(obj_y, 0);
-        u32 endy   = MIN(obj_y + obj_height, 160);
+        // Clip Y coord and height to the rows being built
+        u32 starty = MAX(obj_y, (s32)first_row);
+        u32 endy   = MIN(obj_y + obj_height, (s32)end_row);
 
         // Calculate needed cycles to render the sprite
         u16 cyccnt = is_affine ? (10 + obj_width * 2) : obj_width;
@@ -1642,10 +1929,9 @@ static void order_obj(u32 video_mode)
         case OBJ_MOD_SEMITRAN:
           for(row = starty; row < endy; row++)
           {
-            u32 cur_cnt = obj_priority_count[obj_priority][row];
-            if (rend_cycles[row] < max_rend_cycles && cur_cnt < OBJ_PER_LINE_MAX) {
-              obj_priority_list[obj_priority][row][cur_cnt] = obj_num;
-              obj_priority_count[obj_priority][row] = cur_cnt + 1;
+            if (rend_cycles[row] < max_rend_cycles) {
+              obj_lines.next[row][obj_num] = obj_lines.head[obj_priority][row];
+              obj_lines.head[obj_priority][row] = obj_num;
               rend_cycles[row] += cyccnt;
               // Mark the row as having semi-transparent objects
               obj_alpha_count[row] = 1;
@@ -1659,10 +1945,9 @@ static void order_obj(u32 video_mode)
           // Add the object to the list.
           for(row = starty; row < endy; row++)
           {
-            u32 cur_cnt = obj_priority_count[obj_priority][row];
-            if (rend_cycles[row] < max_rend_cycles && cur_cnt < OBJ_PER_LINE_MAX) {
-              obj_priority_list[obj_priority][row][cur_cnt] = obj_num;
-              obj_priority_count[obj_priority][row] = cur_cnt + 1;
+            if (rend_cycles[row] < max_rend_cycles) {
+              obj_lines.next[row][obj_num] = obj_lines.head[obj_priority][row];
+              obj_lines.head[obj_priority][row] = obj_num;
               rend_cycles[row] += cyccnt;
             }
           }
@@ -1671,6 +1956,9 @@ static void order_obj(u32 video_mode)
       }
     }
   }
+#ifdef HOST_BUILD
+  obj_census(first_row, end_row);
+#endif
 }
 
 u32 layer_order[16];
@@ -1701,7 +1989,7 @@ static void order_layers(u32 layer_flags, u32 vcnt)
 
   for(priority = 3; priority >= 0; priority--)
   {
-    bool anyobj = obj_priority_count[priority][vcnt] > 0;
+    bool anyobj = obj_line_has(priority, vcnt);
     s32 lnum;
 
     for(lnum = 3; lnum >= 0; lnum--)
@@ -1759,14 +2047,136 @@ typedef enum
 // Bit 9 is set if the pixel belongs to a 1st target layer
 // Bit 10 is set if the pixel belongs to a 2nd target layer
 // Bit 11 is set if the pixel belongs to a ST-object
+// The colour-effect table: [i] palette colour i, [512 + i] colour i
+// darkened or brightened by BLDY -- indexed by a pixel's 9-bit colour and
+// its 1st-target bit (bit 9), the darken/brighten merges are one load per
+// pixel instead of expand, multiply, mask and fold (the same arithmetic,
+// done per palette entry). It follows the palette through palette_changed
+// (gba_memory.c's palette writes, savestate loads) and is rebuilt whole
+// when BLDY or the effect changes. A frame that would rebuild more than
+// FX_BUDGET entries (a game rewriting the palette or BLDY on every line)
+// computes per pixel for the rest of that frame instead.
+#define FX_BUDGET 2048u
+static u16 fx_tab[1024] VIDEO_TAIL_BSS;
+static u32 fx_key VIDEO_TAIL_BSS, fx_frame VIDEO_TAIL_BSS, fx_spent VIDEO_TAIL_BSS;
+// the last answer, for the line it was given on: the palette does not
+// change while a line is drawn, and a line with windows asks once per region
+static u32 fx_line_key VIDEO_TAIL_BSS, fx_line_frame VIDEO_TAIL_BSS, fx_line_v VIDEO_TAIL_BSS;
+static const u16 *fx_line_tab VIDEO_TAIL_BSS;
+
+static inline u16 fx_color(u32 c, u32 bright, u32 b)
+{
+  u32 epixel = (c | (c << 16)) & BLND_MSK;
+  u32 pa = !bright ? 0 : ((BLND_MSK * b) >> 4) & BLND_MSK;
+  u32 pb = ((epixel * (16 - b)) >> 4) & BLND_MSK;
+  epixel = (pa + pb) & BLND_MSK;
+  return (u16)((epixel >> 16) | epixel);
+}
+
+// the table for an effect (bright: 1 brighten, 0 darken; b the factor,
+// 0-16), or NULL: compute per pixel (this frame's rebuild budget is spent)
+static __attribute__((noinline)) const u16 *fx_table_build(u32 key, u32 bright, u32 b);
+
+static inline const u16 *fx_table(u32 bright, u32 b)
+{
+  u32 key = 0x10000u | (bright << 8) | b;
+  u32 v = read_ioreg(REG_VCOUNT);
+  if (key == fx_line_key && v == fx_line_v && frame_counter == fx_line_frame)
+    return fx_line_tab;
+  const u16 *t = fx_table_build(key, bright, b);
+  fx_line_key = key;
+  fx_line_v = v;
+  fx_line_frame = frame_counter;
+  fx_line_tab = t;
+  return t;
+}
+
+static __attribute__((noinline)) const u16 *fx_table_build(u32 key, u32 bright, u32 b)
+{
+  if (fx_frame != frame_counter) {
+    fx_frame = frame_counter;
+    fx_spent = 0;
+  }
+  if (key != fx_key) {
+    if (fx_spent + 512 > FX_BUDGET)
+      return NULL;
+    fx_spent += 512;
+    for (u32 i = 0; i < 512; i++) {
+      u16 c = palette_ram_converted[i];
+      fx_tab[i] = c;
+      fx_tab[512 + i] = fx_color(c, bright, b);
+    }
+    memset(palette_changed, 0, sizeof(palette_changed));
+    fx_key = key;
+    return fx_tab;
+  }
+  for (u32 w = 0; w < 16; w++) {
+    u32 m = palette_changed[w];
+    if (!m)
+      continue;
+    u32 n = __builtin_popcount(m);
+    if (fx_spent + n > FX_BUDGET)
+      return NULL;            // the table stays as it is; the bits wait
+    fx_spent += n;
+    palette_changed[w] = 0;
+    do {
+      u32 i = w * 32 + __builtin_ctz(m);
+      u16 c = palette_ram_converted[i];
+      fx_tab[i] = c;
+      fx_tab[512 + i] = fx_color(c, bright, b);
+      m &= m - 1;
+    } while (m);
+  }
+  return fx_tab;
+}
+
+// a semi-transparent sprite's pixel over the one below (merge_blend's)
+static inline u16 st_blend(u32 pixpair, u32 blend_a, u32 blend_b, bool can_saturate)
+{
+  u16 p1 = palette_ram_converted[(pixpair >>  0) & 0x1FF];
+  u16 p2 = palette_ram_converted[(pixpair >> 16) & 0x1FF];
+  u32 p1e = (p1 | (p1 << 16)) & BLND_MSK;
+  u32 p2e = (p2 | (p2 << 16)) & BLND_MSK;
+  u32 pfe = (((p1e * blend_a) + (p2e * blend_b)) >> 4);
+  if (can_saturate && (pfe & (OVFR_MSK | OVFG_MSK | OVFB_MSK))) {
+    if (pfe & OVFG_MSK)
+      pfe |= SATG_MSK;
+    if (pfe & OVFR_MSK)
+      pfe |= SATR_MSK;
+    if (pfe & OVFB_MSK)
+      pfe |= SATB_MSK;
+  }
+  pfe &= BLND_MSK;
+  return (u16)((pfe >> 16) | pfe);
+}
+
+// GCC: always inlined into render_w_effects (each merge has one call site
+// there): with its pre-drawn mode GCC emitted merge_blend<OBJ_BLEND, true>
+// out of line, in the flash -- the per-pixel loop of every screen with
+// semi-transparent sprites. Drop if render_w_effects stops growing it out.
 template <blendtype bldtype, bool st_objs>
-static void merge_blend(u32 start, u32 end, u16 *dst, u32 *src) {
+static inline __attribute__((always_inline))
+void merge_blend(u32 start, u32 end, u16 *dst, u32 *src) {
   u32 bldalpha = read_ioreg(REG_BLDALPHA);
   u32 brightf = MIN(16, read_ioreg(REG_BLDY) & 0x1F);
   u32 blend_a = MIN(16, (bldalpha >> 0) & 0x1F);
   u32 blend_b = MIN(16, (bldalpha >> 8) & 0x1F);
 
   bool can_saturate = blend_a + blend_b > 16;
+
+  if (bldtype == BLEND_DARK || bldtype == BLEND_BRIGHT) {
+    const u16 *tab = fx_table(bldtype == BLEND_BRIGHT, brightf);
+    if (tab) {
+      while (start < end) {
+        u32 pixpair = src[start];
+        if (st_objs && (pixpair & 0x04000800) == 0x04000800)
+          dst[start++] = st_blend(pixpair, blend_a, blend_b, can_saturate);
+        else
+          dst[start++] = tab[pixpair & 0x3FF];
+      }
+      return;
+    }
+  }
 
   if (can_saturate) {
     // If blending can result in saturation, we need to clamp output values.
@@ -1844,8 +2254,18 @@ static void merge_blend(u32 start, u32 end, u16 *dst, u32 *src) {
 
 // Applies brighten/darken effect to a bunch of color-indexed pixels.
 template <blendtype bldtype>
-static void merge_brightness(u32 start, u32 end, u16 *srcdst) {
+static inline __attribute__((always_inline))   /* GCC: as merge_blend */
+void merge_brightness(u32 start, u32 end, u16 *srcdst) {
   u32 brightness = MIN(16, read_ioreg(REG_BLDY) & 0x1F);
+
+  const u16 *tab = fx_table(bldtype == BLEND_BRIGHT, brightness);
+  if (tab) {
+    while (start < end) {
+      srcdst[start] = tab[srcdst[start] & 0x3FF];
+      start++;
+    }
+    return;
+  }
 
   while (start < end) {
     u16 spix = srcdst[start];
@@ -1977,6 +2397,14 @@ void tile_render_layers(u32 start, u32 end, dsttype *dst_ptr, u32 enabled_layers
 }
 
 
+// An indexed line to colours, no effect (what FULLCOLOR draws directly).
+static void merge_none(u32 start, u32 end, u16 *srcdst) {
+  while (start < end) {
+    srcdst[start] = palette_ram_converted[srcdst[start] & 0x1FF];
+    start++;
+  }
+}
+
 // Renders all layers honoring color effects (blending, brighten/darken).
 // It uses different rendering routines depending on the coloring effect
 // requirements, speeding up common cases where no effects are used.
@@ -1988,9 +2416,14 @@ void tile_render_layers(u32 start, u32 end, dsttype *dst_ptr, u32 enabled_layers
 // which similarly uses an indexed color for rendering but recording one
 // color for the background and another one for the object layer.
 
+// pre32 / pre16: the caller already drew the whole line (render_window_one_pass)
+// in the format this region's effect uses -- pre32 the 32-bit buffer
+// (indexed_u32 or stacked), pre16 the 16-bit indexed one in scanline -- so
+// only [start, end) is merged here. Each merge stays one call site: GCC
+// inlines them (a second caller made it emit them once, out of line).
 static void render_w_effects(
   u32 start, u32 end, u16* scanline, u32 enable_flags,
-  const layer_render_struct *renderers
+  const layer_render_struct *renderers, u32 *pre32 = NULL, bool pre16 = false
 ) {
   bool effects_enabled = enable_flags & 0x20;   // Window bit for effects.
   bool obj_blend = obj_alpha_count[read_ioreg(REG_VCOUNT)] > 0;
@@ -2010,10 +2443,12 @@ static void render_w_effects(
       if (some_1st_tgt && non_zero_blend) {
         if (obj_blend) {
           u32 tmp_buf[240];
-          renderers->indexed_u32(start, end, tmp_buf, enable_flags);
-          merge_blend<BLEND_BRIGHT, true>(start, end, scanline, tmp_buf);
+          if (!pre32)
+            renderers->indexed_u32(start, end, tmp_buf, enable_flags);
+          merge_blend<BLEND_BRIGHT, true>(start, end, scanline, pre32 ? pre32 : tmp_buf);
         } else {
-          renderers->indexed_u16(start, end, scanline, enable_flags);
+          if (!pre16)
+            renderers->indexed_u16(start, end, scanline, enable_flags);
           merge_brightness<BLEND_BRIGHT>(start, end, scanline);
         }
         return;
@@ -2030,10 +2465,12 @@ static void render_w_effects(
       if (some_1st_tgt && non_zero_blend) {
         if (obj_blend) {
           u32 tmp_buf[240];
-          renderers->indexed_u32(start, end, tmp_buf, enable_flags);
-          merge_blend<BLEND_DARK, true>(start, end, scanline, tmp_buf);
+          if (!pre32)
+            renderers->indexed_u32(start, end, tmp_buf, enable_flags);
+          merge_blend<BLEND_DARK, true>(start, end, scanline, pre32 ? pre32 : tmp_buf);
         } else {
-          renderers->indexed_u16(start, end, scanline, enable_flags);
+          if (!pre16)
+            renderers->indexed_u16(start, end, scanline, enable_flags);
           merge_brightness<BLEND_DARK>(start, end, scanline);
         }
         return;
@@ -2050,11 +2487,13 @@ static void render_w_effects(
       bool non_trns_tgt = (read_ioreg(REG_BLDALPHA) & 0x1F1F) != 0x001F;
       if (some_1st_tgt && some_2nd_tgt && non_trns_tgt) {
         u32 tmp_buf[240];
-        renderers->stacked(start, end, tmp_buf, enable_flags);
+        u32 *buf = pre32 ? pre32 : tmp_buf;
+        if (!pre32)
+          renderers->stacked(start, end, tmp_buf, enable_flags);
         if (obj_blend)
-          merge_blend<BLEND_ONLY, true>(start, end, scanline, tmp_buf);
+          merge_blend<BLEND_ONLY, true>(start, end, scanline, buf);
         else
-          merge_blend<BLEND_ONLY, false>(start, end, scanline, tmp_buf);
+          merge_blend<BLEND_ONLY, false>(start, end, scanline, buf);
         return;
       }
     }
@@ -2066,10 +2505,15 @@ static void render_w_effects(
   };
 
   // Default rendering mode, without layer effects (except perhaps sprites).
-  if (obj_blend) {
+  // A pre-drawn 32-bit line merges here even without ST objects: with none
+  // on the line no pixel has the ST flag, and this is a palette lookup.
+  if (obj_blend || pre32) {
     u32 tmp_buf[240];
-    renderers->stacked(start, end, tmp_buf, enable_flags);
-    merge_blend<OBJ_BLEND, true>(start, end, scanline, tmp_buf);
+    if (!pre32)
+      renderers->stacked(start, end, tmp_buf, enable_flags);
+    merge_blend<OBJ_BLEND, true>(start, end, scanline, pre32 ? pre32 : tmp_buf);
+  } else if (pre16) {
+    merge_none(start, end, scanline);
   } else {
     renderers->fullcolor(start, end, scanline, enable_flags);
   }
@@ -2301,6 +2745,163 @@ static void render_window_n_pass(u16 *scanline, u32 start, u32 end)
   }
 }
 
+// Windows 0/1 whose regions on this line show the same layers, differing at
+// most in the colour-effect bit (a game dimming or fading only part of the
+// screen, e.g. Super Puzzle Fighter II's wells): the layers are drawn once
+// over the whole line, in the buffer format the effect needs, and each
+// region is then merged with or without the effect. The per-region passes
+// (render_window_n_pass) drew every layer again for each region: 5 regions a
+// line with two side-by-side windows, each a full setup of every layer.
+// Same pixels as those passes (host GBA_SCREENHASH).
+
+struct win_seg { u16 start, end; u8 mask; };
+
+// The regions render_window_n_pass would draw, in its order and with its
+// clipping, as a list: wins[] the windows still to test (0 before 1), the
+// outside last.
+static void window_segments(win_seg *seg, u32 *nseg, u32 start, u32 end,
+                            const u8 *wins, u32 nwins)
+{
+  if (!nwins) {
+    if (start < end)
+      seg[(*nseg)++] = (win_seg){ (u16)start, (u16)end, (u8)(read_ioreg(REG_WINOUT) & 0x3F) };
+    return;
+  }
+  u32 winnum = wins[0];
+  u32 vcount = read_ioreg(REG_VCOUNT);
+  u32 win_top = read_ioreg(REG_WINxV(winnum)) >> 8;
+  u32 win_bot = read_ioreg(REG_WINxV(winnum)) & 0xFF;
+  u32 win_lraw = read_ioreg(REG_WINxH(winnum)) >> 8;
+  u32 win_rraw = read_ioreg(REG_WINxH(winnum)) & 0xFF;
+  u32 win_l = MAX(start, MIN(end, win_lraw));
+  u32 win_r = MAX(start, MIN(end, win_rraw));
+  u8 inmask = (read_ioreg(REG_WININ) >> (8 * winnum)) & 0x3F;
+
+  if (!in_window_y(vcount, win_top, win_bot) || (win_lraw == win_rraw))
+    window_segments(seg, nseg, start, end, wins + 1, nwins - 1);
+  else if (win_lraw < win_rraw) {
+    if (win_l != start)
+      window_segments(seg, nseg, start, win_l, wins + 1, nwins - 1);
+    if (win_l < win_r)
+      seg[(*nseg)++] = (win_seg){ (u16)win_l, (u16)win_r, inmask };
+    if (win_r != end)
+      window_segments(seg, nseg, win_r, end, wins + 1, nwins - 1);
+  } else {
+    if (win_r != start)
+      seg[(*nseg)++] = (win_seg){ (u16)start, (u16)win_r, inmask };
+    window_segments(seg, nseg, win_r, win_l, wins + 1, nwins - 1);
+    if (win_l != end)
+      seg[(*nseg)++] = (win_seg){ (u16)win_l, (u16)end, inmask };
+  }
+}
+
+// The regions of a line depend only on the window control, WIN0H/WIN1H,
+// WININ/WINOUT and whether the line is inside each window vertically: one
+// plan per key, reused while consecutive lines share it (all 144 window
+// lines of a Super Puzzle Fighter II frame) instead of recomputed per line.
+struct win_plan {
+  u16 key, w0h, w1h, win, wout;
+  u8 nseg, use, all_same, mask;
+  win_seg seg[16];
+};
+static win_plan wplan VIDEO_TAIL_BSS;
+
+// whether window n covers this line (render_window_n_pass's test)
+static inline u32 window_on_line(u32 n, u32 vcount)
+{
+  u32 h = read_ioreg(REG_WINxH(n)), v = read_ioreg(REG_WINxV(n));
+  return in_window_y(vcount, v >> 8, v & 0xFF) && (h >> 8) != (h & 0xFF);
+}
+
+// 1 if it drew the line (windows 0 and/or 1, win_ctrl 1-3), 0 to leave it
+// to the per-region passes.
+static int render_window_one_pass(u16 *scanline, u32 win_ctrl)
+{
+  u16 dispcnt = read_ioreg(REG_DISPCNT);
+  u32 video_mode = dispcnt & 0x07;
+  if (video_mode == 3 || video_mode >= 5)
+    return 0;
+  const layer_render_struct *rd = video_mode < 3 ? &tile_mode_renderers
+                                                 : &bitmap_mode_renderers;
+  u32 vcount = read_ioreg(REG_VCOUNT);
+  u32 key = win_ctrl | 0x100;
+  if (win_ctrl & 1) key |= window_on_line(0, vcount) << 4;
+  if (win_ctrl & 2) key |= window_on_line(1, vcount) << 5;
+  win_plan *wp = &wplan;
+  if (wp->key != key || wp->w0h != read_ioreg(REG_WINxH(0)) || wp->w1h != read_ioreg(REG_WINxH(1)) ||
+      wp->win != read_ioreg(REG_WININ) || wp->wout != read_ioreg(REG_WINOUT)) {
+    wp->key = key;
+    wp->w0h = read_ioreg(REG_WINxH(0));
+    wp->w1h = read_ioreg(REG_WINxH(1));
+    wp->win = read_ioreg(REG_WININ);
+    wp->wout = read_ioreg(REG_WINOUT);
+    // the windows to test, 0 before 1 (stores, not a table: no new flash
+    // data in front of the renderer's)
+    u8 wins[2];
+    wins[0] = win_ctrl == 2;
+    wins[1] = 1;
+    u32 nseg = 0;
+    window_segments(wp->seg, &nseg, 0, 240, wins, win_ctrl == 3 ? 2 : 1);
+    wp->nseg = nseg;
+    u32 mask = wp->seg[0].mask, all_same = 1, use = 1;
+    for (u32 i = 1; i < nseg; i++) {
+      if ((wp->seg[i].mask ^ mask) & 0x1F)
+        use = 0;                         // different layers: per region
+      all_same &= wp->seg[i].mask == mask;
+    }
+    wp->use = use;
+    wp->all_same = all_same;
+    wp->mask = mask;
+  }
+  if (!wp->use)
+    return 0;
+  u32 mask = wp->mask, nseg = wp->nseg;
+  const win_seg *seg = wp->seg;
+  if (!layer_count || !(mask & 0x1F))
+    return 0;                          // the backdrop path: per region
+  u32 layers = mask & 0x1F;
+  if (wp->all_same) {
+    render_w_effects(0, 240, scanline, mask, rd);
+    return 1;
+  }
+
+  // Mixed: some regions have the effect bit. As render_w_effects decides
+  // for one of them:
+  u16 bldcnt = read_ioreg(REG_BLDCNT);
+  bool obj_blend = obj_alpha_count[read_ioreg(REG_VCOUNT)] > 0;
+  u32 effect_type = (bldcnt >> 6) & 0x03;
+  bool some_1st_tgt = (bldcnt & 0x3F) != 0;
+  bool effective;
+  if (effect_type == COL_EFFECT_BRIGHT || effect_type == COL_EFFECT_DARK)
+    effective = some_1st_tgt && (read_ioreg(REG_BLDY) & 0x1F) != 0;
+  else if (effect_type == COL_EFFECT_BLEND)
+    effective = some_1st_tgt && (bldcnt & 0x3F00) != 0 &&
+                (read_ioreg(REG_BLDALPHA) & 0x1F1F) != 0x001F;
+  else
+    effective = false;
+  if (!effective) {
+    // the effect regions fall back to plain drawing too
+    render_w_effects(0, 240, scanline, layers, rd);
+    return 1;
+  }
+
+  // The whole line once, in the format the effect regions use; then every
+  // region merges from it (render_w_effects, pre-drawn).
+  u32 tmp_buf[240];
+  u32 *pre32 = NULL;
+  if (effect_type == COL_EFFECT_BLEND) {
+    rd->stacked(0, 240, tmp_buf, layers);
+    pre32 = tmp_buf;
+  } else if (obj_blend) {
+    rd->indexed_u32(0, 240, tmp_buf, layers);
+    pre32 = tmp_buf;
+  } else
+    rd->indexed_u16(0, 240, scanline, layers);
+  for (u32 i = 0; i < nseg; i++)
+    render_w_effects(seg[i].start, seg[i].end, scanline, seg[i].mask, rd, pre32, !pre32);
+  return 1;
+}
+
 // Renders a full scaleline, taking into consideration windowing effects.
 // Breaks the rendering step into N steps, for each windowed region.
 static void render_scanline_window(u16 *scanline)
@@ -2315,15 +2916,18 @@ static void render_scanline_window(u16 *scanline)
     break;
 
   case 0x1: // Window 0
-    render_window_n_pass<render_windowout_pass, 0>(scanline, 0, 240);
+    if (!render_window_one_pass(scanline, win_ctrl))
+      render_window_n_pass<render_windowout_pass, 0>(scanline, 0, 240);
     break;
 
   case 0x2: // Window 1
-    render_window_n_pass<render_windowout_pass, 1>(scanline, 0, 240);
+    if (!render_window_one_pass(scanline, win_ctrl))
+      render_window_n_pass<render_windowout_pass, 1>(scanline, 0, 240);
     break;
 
   case 0x3: // Window 0 & 1
-    render_window_n_pass<render_window_n_pass<render_windowout_pass, 1>, 0>(scanline, 0, 240);
+    if (!render_window_one_pass(scanline, win_ctrl))
+      render_window_n_pass<render_window_n_pass<render_windowout_pass, 1>, 0>(scanline, 0, 240);
     break;
 
   case 0x4: // Window Obj
@@ -2355,6 +2959,107 @@ static const u8 active_layers[] = {
   0,
 };
 
+#ifdef GBA_VIDEO_TRACE
+/* Host-only (HOST_EXTRA_DEFS=-DGBA_VIDEO_TRACE): which display setups the
+ * visible lines use, per 120 frames (the device PROF window), so a heavy
+ * window can be matched to what it draws. Key: DISPCNT, BLDCNT, and the
+ * enabled BGs' control registers. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+struct vt_ent { uint16_t disp, bld, bg[4], win[6], alpha, bldy; uint32_t lines, objlines, alines; };
+#define VT_KEY (12 * sizeof(uint16_t))
+static vt_ent vt_tab[64];
+static u32 vt_n, vt_frame;
+static int vt_cmp(const void *a, const void *b)
+{ return (int)((const vt_ent *)b)->lines - (int)((const vt_ent *)a)->lines; }
+static void video_trace_line(u16 dispcnt, u32 vcount)
+{
+  if (vcount < 160) {
+    vt_ent k; memset(&k, 0, sizeof k);
+    k.disp = dispcnt; k.bld = read_ioreg(REG_BLDCNT);
+    for (int i = 0; i < 4; i++)
+      if (dispcnt & (0x100 << i)) k.bg[i] = read_ioreg(REG_BGxCNT(i));
+    if (dispcnt & 0xE000) {   /* any window: its ranges, contents and the effect factors */
+      for (int w = 0; w < 6; w++) k.win[w] = read_ioreg(REG_WIN0H + w);
+      k.alpha = read_ioreg(REG_BLDALPHA); k.bldy = read_ioreg(REG_BLDY);
+    }
+    u32 i;
+    for (i = 0; i < vt_n; i++)
+      if (!memcmp(&vt_tab[i], &k, VT_KEY)) break;
+    if (i == vt_n && vt_n < 64) vt_tab[vt_n++] = k;
+    if (i < vt_n) { vt_tab[i].lines++; for (int p = 0; p < 4; p++) for (u32 o = obj_lines.head[p][vcount]; o != OBJ_NONE; o = obj_lines.next[vcount][o]) vt_tab[i].objlines++; vt_tab[i].alines += obj_alpha_count[vcount] != 0; }
+  }
+  if (vcount == 159 && ++vt_frame % 120 == 0) {
+    qsort(vt_tab, vt_n, sizeof *vt_tab, vt_cmp);
+    for (u32 i = 0; i < vt_n && i < 8; i++) {
+      printf("VTR win=%u lines=%5u%% semitransparent-obj lines=%3u%% disp=%04x mode=%u bld=%04x bg=%04x,%04x,%04x,%04x objs/line=%u.%u\n",
+             vt_frame / 120 - 1, vt_tab[i].lines * 100 / (120 * 160), vt_tab[i].lines ? vt_tab[i].alines * 100 / vt_tab[i].lines : 0, vt_tab[i].disp, vt_tab[i].disp & 7,
+             vt_tab[i].bld, vt_tab[i].bg[0], vt_tab[i].bg[1], vt_tab[i].bg[2], vt_tab[i].bg[3],
+             vt_tab[i].lines ? vt_tab[i].objlines / vt_tab[i].lines : 0, vt_tab[i].lines ? vt_tab[i].objlines * 10 / vt_tab[i].lines % 10 : 0);
+      if (vt_tab[i].disp & 0xE000)
+        printf("VTR     win0h=%04x win1h=%04x win0v=%04x win1v=%04x winin=%04x winout=%04x alpha=%04x bldy=%04x\n",
+               vt_tab[i].win[0], vt_tab[i].win[1], vt_tab[i].win[2], vt_tab[i].win[3], vt_tab[i].win[4], vt_tab[i].win[5],
+               vt_tab[i].alpha, vt_tab[i].bldy);
+    }
+    vt_n = 0;
+  }
+}
+#endif
+
+#ifdef HOST_BUILD
+/* Host: GBA_SCREENHASH=N prints the hash of the picture drawn (240x160, the
+ * renderer's output before scaling) every N-th frame, for checking that a
+ * renderer change draws the same pixels: compare two runs' SCRHASH lines.
+ * The REC/hash lines do not see the picture. Frames not drawn print nothing. */
+#include <stdio.h>
+#include <stdlib.h>
+static void screen_hash_line(const u16 *p, u32 vcount)
+{
+  static int every = -1;
+  static u32 h, lines, frame;
+  if (every < 0) {
+    const char *e = getenv("GBA_SCREENHASH");
+    every = e ? atoi(e) : 0;
+  }
+  if (every <= 0 || vcount >= 160)
+    return;
+  if (vcount == 0) {
+    h = 2166136261u;
+    lines = 0;
+  }
+  for (u32 i = 0; i < 240; i++)
+    h = (h ^ p[i]) * 16777619u;
+  lines++;
+  if (vcount == 159) {
+    if (lines == 160 && frame % (u32)every == 0)
+      printf("SCRHASH n=%u h=%08x\n", frame, h);
+    frame++;
+  }
+}
+#endif
+
+
+/* Tilt mode's badge (a cart with a rotation sensor, gba_memory.c): "TILT",
+ * white on black, 3x5 glyphs, in the picture's bottom-left corner -- the
+ * scaler enlarges it with the picture. In the flash: once a frame, and only
+ * while tilt mode is on. */
+extern "C" bool gba_tilt_on;
+static GBA_COLD __attribute__((noinline)) void tilt_badge(u16 *screen, u32 pitch)
+{
+  static const u8 glyph[3][5] = { { 7, 2, 2, 2, 2 }, { 7, 2, 2, 2, 7 }, { 4, 4, 4, 4, 7 } };
+  static const u8 text[4] = { 0, 1, 2, 0 };
+  const u32 x0 = 1, y0 = 160 - 8, w = 18, h = 7;
+  for (u32 y = 0; y < h; y++)
+    for (u32 x = 0; x < w; x++)
+      screen[(y0 + y) * pitch + x0 + x] = 0x0000;
+  for (u32 c = 0; c < 4; c++)
+    for (u32 r = 0; r < 5; r++)
+      for (u32 b = 0; b < 3; b++)
+        if (glyph[text[c]][r] & (4 >> b))
+          screen[(y0 + 1 + r) * pitch + x0 + 1 + c * 4 + b] = 0xFFFF;
+}
 void update_scanline(void)
 {
   u32 pitch = get_screen_pitch();
@@ -2366,12 +3071,59 @@ void update_scanline(void)
   if(skip_next_frame)
     return;
 
+#ifdef GBA_VIDEO_TRACE
+  video_trace_line(dispcnt, vcount);
+#endif
+  GBA_PROF_START(GBA_PART_PPU);
   // If OAM has been modified since the last scanline has been updated then
-  // reorder and reprofile the OBJ lists.
+  // reorder and reprofile the OBJ lists -- the rows from this one down: the
+  // ones above are drawn already this frame. A line outside the built rows
+  // (further down, or above them in the next frame with OAM unchanged) gets
+  // its rows then, from the same OAM with the same mode and sprite limit as
+  // that build: the lists a 160-row build would have left (each row's list
+  // depends on that row alone).
+  // A game that rewrites OAM during the frame (a sprite multiplexer: Super
+  // Puzzle Fighter II, 19 builds a frame on a full board) refilled every row
+  // down to the bottom at each rewrite, most of them again a few lines later
+  // (3% of the device's time there): after a frame with more than one build,
+  // a build covers OBJ_BAND rows and the next rows are built as they come.
+  // One build a frame keeps the whole screen in one pass (one OAM walk).
+  if (vcount == 0) {
+    obj_band = obj_builds > 1 ? OBJ_BAND : 160;
+    obj_builds = 0;
+  }
+  u32 obj_end = vcount + (obj_band ? obj_band : 160);
+  if (obj_end > 160)
+    obj_end = 160;
   if(reg[OAM_UPDATED])
   {
-    order_obj(video_mode);
+    bool hblank_free = dispcnt & 0x20;
+    obj_build_maxcyc = !sprite_limit ? REND_CYC_MAX :
+                        hblank_free  ? REND_CYC_REDUCED :
+                                       REND_CYC_SCANLINE;
+    obj_build_mode = video_mode;
+    order_obj(video_mode, vcount, obj_end, obj_build_maxcyc);
+    obj_rows_from = vcount;
+    obj_rows_to = obj_end;
     reg[OAM_UPDATED] = 0;
+    if (obj_builds < 255)
+      obj_builds++;
+  }
+  else if (vcount < obj_rows_from && obj_end >= obj_rows_from)
+  {
+    order_obj(obj_build_mode, vcount, obj_rows_from, obj_build_maxcyc);
+    obj_rows_from = vcount;
+  }
+  else if (vcount == obj_rows_to)
+  {
+    order_obj(obj_build_mode, vcount, obj_end, obj_build_maxcyc);
+    obj_rows_to = obj_end;
+  }
+  else if (vcount < obj_rows_from || vcount > obj_rows_to)
+  {
+    order_obj(obj_build_mode, vcount, obj_end, obj_build_maxcyc);
+    obj_rows_from = vcount;
+    obj_rows_to = obj_end;
   }
 
   order_layers((dispcnt >> 8) & active_layers[video_mode], vcount);
@@ -2381,6 +3133,9 @@ void update_scanline(void)
     memset(screen_offset, 0xff, 240*sizeof(u16));
   else
     render_scanline_window(screen_offset);
+#ifdef HOST_BUILD
+  screen_hash_line(screen_offset, vcount);
+#endif
 
   // Mode 0 does not use any affine params at all.
   if (video_mode) {
@@ -2407,6 +3162,10 @@ void update_scanline(void)
       affine_reference_y[1] += (s16)read_ioreg(REG_BG3PD);
     }
   }
+  /* a gyro cart's tilt mode: its badge over the finished picture */
+  if (__builtin_expect(gba_tilt_on, 0) && vcount == 159)
+    tilt_badge(get_screen_pixels(), pitch);
+  GBA_PROF_STOP(GBA_PART_PPU);
 }
 
 

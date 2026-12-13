@@ -60,6 +60,7 @@ extern "C" {
  * Core/Src/porting/gba/gba_bios_hle.c — same idea as the M4A HLE: meaning on
  * the host, guest cycles charged. SoftReset / Halt / IntrWait stay in BIOS. */
 extern "C" int gba_bios_hle(unsigned number, unsigned *regs, int *cycles);
+#include "gba_idle.h"
 
 /* Apply a guest-cycle cost. Anything that does not fit the current slice parks
  * the CPU in CPU_DMA sleep (same path as an immediate DMA), so update_gba keeps
@@ -322,7 +323,7 @@ static const u8 gba_header_logo[156] = {
 #define calculate_v_flag_add(dest, src_a, src_b)                              \
   v_flag = ((~((src_a) ^ (src_b)) & ((src_a) ^ (dest))) >> 31)
 
-#define calculate_reg_sh()                                                    \
+#define calculate_reg_sh_body()                                               \
   u32 reg_sh = 0;                                                             \
   switch((opcode >> 4) & 0x07)                                                \
   {                                                                           \
@@ -411,7 +412,7 @@ static const u8 gba_header_logo[156] = {
     }                                                                         \
   }                                                                           \
 
-#define calculate_reg_sh_flags()                                              \
+#define calculate_reg_sh_flags_body()                                         \
   u32 reg_sh = 0;                                                             \
   switch((opcode >> 4) & 0x07)                                                \
   {                                                                           \
@@ -564,7 +565,7 @@ static const u8 gba_header_logo[156] = {
     }                                                                         \
   }                                                                           \
 
-#define calculate_reg_offset()                                                \
+#define calculate_reg_offset_body()                                           \
   u32 reg_offset = 0;                                                         \
   switch((opcode >> 5) & 0x03)                                                \
   {                                                                           \
@@ -609,6 +610,82 @@ static const u8 gba_header_logo[156] = {
     }                                                                         \
   }                                                                           \
 
+/* The barrel shifter for register operands, and the register offset of
+ * LDR/STR, are one shared copy each (the _body macros, unchanged): expanded
+ * in place they were ~500 B in each of the 32 register-operand ALU cases
+ * and ~100 B in each register-offset load/store, most of execute_arm's ITCM.
+ * The shifts by an immediate (LSL/LSR/ASR #n for an operand or an offset,
+ * LSL #n for a flag-setting operand), nearly all real code, stay inline: a
+ * call for every one of them cost the device ~5% (Tony Hawk). GCC: noinline
+ * keeps one copy; re-check execute_arm's size if these change. */
+static __attribute__((noinline)) u32 arm_reg_sh(u32 opcode, u32 c_flag)
+{
+  u32 rm = opcode & 0x0F;
+  calculate_reg_sh_body();
+  return reg_sh;
+}
+
+/* the value in the low word, the carry out in the high word */
+static __attribute__((noinline)) u64 arm_reg_sh_flags(u32 opcode, u32 c_flag)
+{
+  u32 rm = opcode & 0x0F;
+  calculate_reg_sh_flags_body();
+  return reg_sh | ((u64)c_flag << 32);
+}
+
+static __attribute__((noinline)) u32 arm_reg_offset(u32 opcode, u32 c_flag)
+{
+  u32 rm = opcode & 0x0F;
+  calculate_reg_offset_body();
+  return reg_offset;
+}
+
+#define calculate_reg_sh()                                                    \
+  u32 reg_sh;                                                                 \
+  {                                                                           \
+    const u32 _t = (opcode >> 4) & 0x07, _imm = (opcode >> 7) & 0x1F;         \
+    if (_t == 0)            /* LSL #imm (#0 = no shift) */                    \
+      reg_sh = reg[rm] << _imm;                                               \
+    else if (_t == 2)       /* LSR #imm (#0 = #32) */                         \
+      reg_sh = _imm ? reg[rm] >> _imm : 0;                                    \
+    else if (_t == 4)       /* ASR #imm (#0 = #32) */                         \
+      reg_sh = (s32)reg[rm] >> (_imm ? _imm : 31);                            \
+    else                    /* ROR/RRX, shifts by a register */               \
+      reg_sh = arm_reg_sh(opcode, c_flag);                                    \
+  }                                                                           \
+
+#define calculate_reg_sh_flags()                                              \
+  u32 reg_sh;                                                                 \
+  if ((opcode & 0x70) == 0) {   /* LSL #imm (#0: the carry is unchanged) */   \
+    const u32 _imm = (opcode >> 7) & 0x1F;                                    \
+    reg_sh = reg[rm];                                                         \
+    if (_imm) {                                                               \
+      c_flag = (reg_sh >> (32 - _imm)) & 0x01;                                \
+      reg_sh <<= _imm;                                                        \
+    }                                                                         \
+  } else {                                                                    \
+    u64 _r = arm_reg_sh_flags(opcode, c_flag);                                \
+    reg_sh = (u32)_r;                                                         \
+    c_flag = (u32)(_r >> 32);                                                 \
+  }                                                                           \
+
+/* LSL/LSR/ASR #imm inline, as calculate_reg_sh: texture mappers and table
+ * lookups index with them (ldrb rd, [rn, rm, lsr #24]: 4 per pixel quad in
+ * V-Rally 3's span loop, 43% of its race); ROR/RRX call the shared copy. */
+#define calculate_reg_offset()                                                \
+  u32 reg_offset;                                                             \
+  {                                                                           \
+    const u32 _t = (opcode >> 5) & 0x03, _imm = (opcode >> 7) & 0x1F;         \
+    if (_t == 0)            /* LSL #imm */                                    \
+      reg_offset = reg[rm] << _imm;                                           \
+    else if (_t == 1)       /* LSR #imm (#0 = #32) */                         \
+      reg_offset = _imm ? reg[rm] >> _imm : 0;                                \
+    else if (_t == 2)       /* ASR #imm (#0 = #32) */                         \
+      reg_offset = (s32)reg[rm] >> (_imm ? _imm : 31);                        \
+    else                    /* ROR #imm, RRX */                               \
+      reg_offset = arm_reg_offset(opcode, c_flag);                            \
+  }                                                                           \
+
 #define calculate_flags_add(dest, src_a, src_b)                               \
   calculate_z_flag(dest);                                                     \
   calculate_n_flag(dest);                                                     \
@@ -635,10 +712,11 @@ static const u8 gba_header_logo[156] = {
    (v_flag << 28) | (reg[REG_CPSR] & 0xFF)                                    \
 
 #define check_pc_region()                                                     \
-  new_pc_region = (reg[REG_PC] >> 15);                                        \
+  new_pc_region = (pc >> 15);                                                 \
   if(new_pc_region != pc_region)                                              \
   {                                                                           \
     pc_region = new_pc_region;                                                \
+    fetch_row = ws_cyc_seq[(new_pc_region >> 9) & 0xF];                       \
     pc_address_block = memory_map_read[new_pc_region];                        \
     touch_gamepak_page(pc_region);                                            \
                                                                               \
@@ -647,8 +725,15 @@ static const u8 gba_header_logo[156] = {
   }                                                                           \
 
 
+/* The PC lives in reg[REG_PC] as always; execute_arm keeps a copy in the
+ * local pc (loaded at the top of the loop and after every instruction), so
+ * an offset is a store from a register, not a load-add-store of reg[15]
+ * (~8 loads of it per instruction were the largest fixed cost of the
+ * interpreter on the device). Used only where nothing else has written
+ * reg[REG_PC] since the fetch; the block transfers, which are functions,
+ * advance reg[REG_PC] themselves. */
 #define arm_pc_offset(val)                                                    \
-  reg[REG_PC] += val                                                          \
+  reg[REG_PC] = (pc += (val))                                                 \
 
 #define arm_next_instruction()                                                \
 {                                                                             \
@@ -656,8 +741,30 @@ static const u8 gba_header_logo[156] = {
   goto skip_instruction;                                                      \
 }                                                                             \
 
+/* GBA_PC_CHECK (host): after every instruction, the local copy must equal
+ * reg[REG_PC] -- a write of the PC that forgot the copy aborts at once */
+#ifdef GBA_PC_CHECK
+#define PC_CHECK()                                                            \
+  if (pc != reg[REG_PC]) {                                                    \
+    fprintf(stderr, "PC_CHECK: local %08x != reg %08x (opcode %08x)\n",       \
+            pc, reg[REG_PC], opcode);                                         \
+    abort();                                                                  \
+  }
+#else
+#define PC_CHECK()
+#endif
+
+/* a write of rd that may be the PC: the local copy follows it */
+#define arm_write_rd(value)                                                   \
+{                                                                             \
+  u32 _v = (value);                                                           \
+  reg[rd] = _v;                                                               \
+  if (__builtin_expect(rd == REG_PC, 0))                                      \
+    pc = _v;                                                                  \
+}                                                                             \
+
 #define thumb_pc_offset(val)                                                  \
-  reg[REG_PC] += val                                                          \
+  reg[REG_PC] = (pc += (val))                                                 \
 
 
 // It should be okay to still generate result flags, spsr will overwrite them.
@@ -666,7 +773,7 @@ static const u8 gba_header_logo[156] = {
 
 #define check_for_interrupts()                                                \
   if((read_ioreg(REG_IE) & read_ioreg(REG_IF)) &&                             \
-   read_ioreg(REG_IME) && ((reg[REG_CPSR] & 0x80) == 0))                      \
+   (read_ioreg(REG_IME) & 1) && ((reg[REG_CPSR] & 0x80) == 0))                \
   {                                                                           \
     REG_MODE(MODE_IRQ)[6] = reg[REG_PC] + 4;                                  \
     REG_SPSR(MODE_IRQ) = reg[REG_CPSR];                                       \
@@ -725,7 +832,7 @@ static const u8 gba_header_logo[156] = {
   arm_data_proc_##type();                                                     \
   dest = expr;                                                                \
   arm_pc_offset(-4);                                                          \
-  reg[rd] = dest;                                                             \
+  arm_write_rd(dest);                                                         \
 }                                                                             \
 
 #define flags_vars(src_a, src_b)                                              \
@@ -740,7 +847,7 @@ static const u8 gba_header_logo[156] = {
   u32 dest = expr;                                                            \
   calculate_flags_logic(dest);                                                \
   arm_pc_offset(-4);                                                          \
-  reg[rd] = dest;                                                             \
+  arm_write_rd(dest);                                                         \
   arm_spsr_restore_check();                                                   \
 }                                                                             \
 
@@ -756,7 +863,7 @@ static const u8 gba_header_logo[156] = {
   c_flag |= (dest < _sc);                                                     \
   calculate_flags_add(dest, _sa, _sb);                                        \
   arm_pc_offset(-4);                                                          \
-  reg[rd] = dest;                                                             \
+  arm_write_rd(dest);                                                         \
   arm_spsr_restore_check();                                                   \
 }
 
@@ -769,7 +876,7 @@ static const u8 gba_header_logo[156] = {
   dest = _sa + (~(_sb)) + _sc;                                                \
   calculate_flags_sub(dest, _sa, _sb, _sc);                                   \
   arm_pc_offset(-4);                                                          \
-  reg[rd] = dest;                                                             \
+  arm_write_rd(dest);                                                         \
   arm_spsr_restore_check();                                                   \
 }                                                                             \
 
@@ -821,8 +928,8 @@ static const u8 gba_header_logo[156] = {
   arm_decode_multiply();                                                      \
   dest = (reg[rm] * reg[rs]) add_op;                                          \
   arm_multiply_flags_##flags(dest);                                           \
-  reg[rd] = dest;                                                             \
   arm_pc_offset(4);                                                           \
+  arm_write_rd(dest + ((rd == REG_PC) << 2));  /* rd = pc: as the old += 4 */ \
 }                                                                             \
 
 #define arm_multiply_long_addop(type)                                         \
@@ -839,9 +946,11 @@ static const u8 gba_header_logo[156] = {
   dest_lo = (u32)dest;                                                        \
   dest_hi = (u32)(dest >> 32);                                                \
   arm_multiply_long_flags_##flags(dest_lo, dest_hi);                          \
-  reg[rdlo] = dest_lo;                                                        \
-  reg[rdhi] = dest_hi;                                                        \
   arm_pc_offset(4);                                                           \
+  reg[rdlo] = dest_lo + ((rdlo == REG_PC) << 2);                              \
+  reg[rdhi] = dest_hi + ((rdhi == REG_PC) << 2);                              \
+  if (__builtin_expect((rdlo == REG_PC) | (rdhi == REG_PC), 0))               \
+    pc = reg[REG_PC];                                                         \
 }                                                                             \
 
 // Index by PRS fields (1 and 4 only!) and User-Privileged mode
@@ -862,10 +971,11 @@ const u32 spsr_masks[4] = { 0x00000000, 0x000000EF, 0xF0000000, 0xF00000EF };
 
 #define arm_psr_read(dummy, psr_reg)                                          \
   collapse_flags();                                                           \
-  reg[rd] = psr_reg                                                           \
+  arm_write_rd(psr_reg)                                                       \
 
 #define arm_psr_store_cpsr(source)                                            \
   const u32 store_mask = cpsr_masks[psr_pfield][PRIVMODE(reg[CPU_MODE])];     \
+  collapse_flags();   /* lazy flags: the bits not stored come from here */    \
   reg[REG_CPSR] = (source & store_mask) | (reg[REG_CPSR] & (~store_mask));    \
   extract_flags();                                                            \
   if(store_mask & 0xFF)                                                       \
@@ -910,6 +1020,60 @@ const u32 spsr_masks[4] = { 0x00000000, 0x000000EF, 0xF0000000, 0xF00000EF };
 #define aligned_address_mask16 0xF0000001
 #define aligned_address_mask32 0xF0000003
 
+/* An alert (a halt, an interrupt) raised by an instruction is checked
+ * once it ends. The per-instruction tails (ARM and Thumb) do not test it: raising one
+ * also subtracts ALERT_BIAS from the cycle count, so the tail's own
+ * "cycles left?" test catches it, and alert: adds the bias back -- the same
+ * instruction, the same cycle count. Every alert raised in execute_arm goes
+ * through CPU_ALERT_OR (the stores, the block transfers). */
+#define ALERT_BIAS (1 << 29)
+#define ALERT_STOP (CPU_ALERT_HALT | CPU_ALERT_IRQ)
+#define CPU_ALERT_OR(...)  /* variadic: template arguments carry commas */  \
+  {                                                                           \
+    cpu_alert_type _al = (__VA_ARGS__);                                       \
+    if (__builtin_expect(_al != CPU_ALERT_NONE, 0)) {                         \
+      if ((_al & ALERT_STOP) && !(cpu_alert & ALERT_STOP))                    \
+        cycles_remaining -= ALERT_BIAS;                                       \
+      cpu_alert |= _al;                                                       \
+    }                                                                         \
+  }                                                                           \
+
+static __attribute__((noinline)) cpu_alert_type cpu_store8(u32 a, u32 v)
+{
+  if (((a >> 24) - 2) <= 1) {
+    *(u8 *)(memory_map_read[a >> 15] + (a & 0x7FFF)) = (u8)v;
+    gba_idle_sidefx++;
+    return CPU_ALERT_NONE;
+  }
+  gba_idle_sidefx++;     /* I/O, video: a side effect too */
+  return write_memory8(a, (u8)v);
+}
+
+static __attribute__((noinline)) cpu_alert_type cpu_store16(u32 a, u32 v)
+{
+  if (((a >> 24) - 2) <= 1) {
+    *(u16 *)(memory_map_read[a >> 15] + (a & 0x7FFF)) = (u16)v;
+    gba_idle_sidefx++;
+    return CPU_ALERT_NONE;
+  }
+  gba_idle_sidefx++;     /* I/O, video: a side effect too */
+  return write_memory16(a, (u16)v);
+}
+
+static __attribute__((noinline)) cpu_alert_type cpu_store32(u32 a, u32 v)
+{
+  if (((a >> 24) - 2) <= 1) {
+    *(u32 *)(memory_map_read[a >> 15] + (a & 0x7FFF)) = v;
+    gba_idle_sidefx++;
+    return CPU_ALERT_NONE;
+  }
+  gba_idle_sidefx++;     /* I/O, video: a side effect too */
+  return write_memory32(a, v);
+}
+
+/* the word store, for the game HLEs (src/hle) */
+extern "C" u32 cpu_hle_store32(u32 a, u32 v) { return cpu_store32(a, v); }
+
 #define fast_read_memory(size, type, addr, dest, readfn)                      \
 {                                                                             \
   u8 *map;                                                                    \
@@ -924,7 +1088,7 @@ const u32 spsr_masks[4] = { 0x00000000, 0x000000EF, 0xF0000000, 0xF00000EF };
   }                                                                           \
                                                                               \
   if (                                                                        \
-     (((_address >> 24) == 0) && (reg[REG_PC] >= 0x4000)) ||  /* BIOS read */ \
+     (((_address >> 24) == 0) && (pc >= 0x4000)) ||  /* BIOS read */          \
      (_address & aligned_address_mask##size) ||      /* Unaligned access */   \
      !(map = memory_map_read[_address >> 15])        /* Unmapped memory */    \
   )                                                                           \
@@ -938,6 +1102,17 @@ const u32 spsr_masks[4] = { 0x00000000, 0x000000EF, 0xF0000000, 0xF00000EF };
   }                                                                           \
 }                                                                             \
 
+/* Every store goes through cpu_store8/16/32 (below, in ITCM with the
+ * interpreter): a store to work RAM (EWRAM 0x02, IWRAM 0x03) is done there,
+ * exactly as write_memory##size would (the same bytes through the same page
+ * map, the idle skip's side-effect count), so most stores never leave ITCM
+ * for the write_memory functions in AXI RAM (a veneer, a long jump and a
+ * region switch each). Every other region goes to write_memory##size as
+ * before. GCC: one small function per size, not the test inlined at every
+ * store site -- that grew execute_arm by ~3 KB and overflowed ITCM. */
+#define work_ram_store(size, _a, v)                                           \
+  CPU_ALERT_OR(cpu_store##size(_a, v))                                        \
+
 #define fast_write_memory(size, type, address, value)                         \
 {                                                                             \
   u32 _address = (address) & ~(aligned_address_mask##size & 0x03);            \
@@ -948,7 +1123,7 @@ const u32 spsr_masks[4] = { 0x00000000, 0x000000EF, 0xF0000000, 0xF00000EF };
     STATS_MEMORY_ACCESS(write, type, region);                                 \
   }                                                                           \
                                                                               \
-  cpu_alert |= write_memory##size(_address, value);                           \
+  work_ram_store(size, _address, value);                                      \
 }                                                                             \
 
 #define load_aligned32(address, dest)                                         \
@@ -982,7 +1157,13 @@ const u32 spsr_masks[4] = { 0x00000000, 0x000000EF, 0xF0000000, 0xF00000EF };
     cycles_remaining -= ws_cyc_seq[region][1];                                \
     STATS_MEMORY_ACCESS(write, u32, region);                                  \
   }                                                                           \
-  cpu_alert |= write_memory32(_address, value);                               \
+  /* only the block transfers use this: the work-RAM store done here, as  */  \
+  /* cpu_store32 would, without a call per register                       */  \
+  if (((_address >> 24) - 2) <= 1) {                                          \
+    *(u32 *)(memory_map_read[_address >> 15] + (_address & 0x7FFF)) = (value); \
+    gba_idle_sidefx++;                                                        \
+  } else                                                                      \
+    cpu_alert |= write_memory32(_address, value);                             \
 }                                                                             \
 
 #define load_memory_u8(address, dest)                                         \
@@ -1012,7 +1193,9 @@ const u32 spsr_masks[4] = { 0x00000000, 0x000000EF, 0xF0000000, 0xF00000EF };
 #define no_op                                                                 \
 
 #define arm_access_memory_writeback_yes(off_op)                               \
-  reg[rn] = address off_op                                                    \
+  reg[rn] = address off_op;                                                   \
+  if (__builtin_expect(rn == REG_PC, 0))                                      \
+    pc = reg[REG_PC]                                                          \
 
 #define arm_access_memory_writeback_no(off_op)                                \
 
@@ -1038,16 +1221,32 @@ const u32 spsr_masks[4] = { 0x00000000, 0x000000EF, 0xF0000000, 0xF00000EF };
   arm_pc_offset(-4);                                                          \
   arm_access_memory_writeback_##wb(wb_off_op);                                \
   access_type##_memory_##mem_type(address, access_type##_reg_op);             \
+  arm_access_memory_pc_##access_type();                                       \
 }                                                                             \
+
+/* a load into the PC: the local copy follows it */
+#define arm_access_memory_pc_load()                                           \
+  if (__builtin_expect(rd == REG_PC, 0))                                      \
+    pc = reg[REG_PC]                                                          \
+
+#define arm_access_memory_pc_store()                                          \
 
 // Excutes an LDM/STM instruction
 
 typedef enum { AccLoad, AccStore } AccMode;
 typedef enum { AddrPreInc, AddrPreDec, AddrPostInc, AddrPostDec } AddrMode;
 
-template<AccMode mode, bool writeback, bool sbit, AddrMode addr_mode>
-inline cpu_alert_type exec_arm_block_mem(u32 rn, u32 reglist, s32 &cycles_remaining) {
+/* LDM/STM: one body each for ARM and Thumb, the addressing mode passed in.
+ * The common forms (exec_arm_block_mem below: push/pop, LDMIA/STMIA, the
+ * LDMDB frame return; every Thumb form) inline it with constant arguments,
+ * as gpSP's templates did; the 26 other ARM forms share one noinline copy.
+ * All 38 inlined were ~8 KB of ITCM; all shared cost the device ~3%
+ * (a call per LDM/STM, Tony Hawk). */
+static inline __attribute__((always_inline)) cpu_alert_type exec_arm_block_mem_body(
+    u32 rn, u32 reglist, s32 &cycles_ref,
+    AccMode mode, bool writeback, bool sbit, AddrMode addr_mode) {
   cpu_alert_type cpu_alert = CPU_ALERT_NONE;
+  s32 cycles_remaining = cycles_ref;   /* a local: the reference was stored per register */
   // Register register usage stats.
   using_register(arm, rn, memory_base);
   using_register_list(arm, reglist, 16);
@@ -1082,18 +1281,21 @@ inline cpu_alert_type exec_arm_block_mem(u32 rn, u32 reglist, s32 &cycles_remain
   if (writeback && writeback_first)
     reg[rn] = endaddr;
 
-  arm_pc_offset(4);  // Advance PC
+  reg[REG_PC] += 4;  // Advance PC (a function: no local pc here)
 
-  for (u32 i = 0; i < 16; i++)  {
-    if ((reglist >> i) & 0x01) {
-      if (mode == AccLoad) {
-        load_aligned32(address, reg[i]);
-      } else {
-        store_aligned32(address, (i == REG_PC) ? reg[REG_PC] + 4 : reg[i]);
-      }
-      address += 4;
+  for (u32 l = reglist; l; l &= l - 1) {     /* the set bits, lowest first */
+    u32 i = __builtin_ctz(l);
+    if (mode == AccLoad) {
+      load_aligned32(address, reg[i]);
+    } else {
+      store_aligned32(address, (i == REG_PC) ? reg[REG_PC] + 4 : reg[i]);
     }
+    address += 4;
   }
+  /* any block store is a side effect, I/O and video ones included (those
+   * store_aligned32 does not count); once per transfer */
+  if (mode == AccStore)
+    gba_idle_sidefx++;
 
   if (writeback && !writeback_first)
     reg[rn] = endaddr;
@@ -1101,12 +1303,15 @@ inline cpu_alert_type exec_arm_block_mem(u32 rn, u32 reglist, s32 &cycles_remain
   if (sbit && (mode == AccStore || rn != REG_PC))
     set_cpu_mode(cpu_modes[old_cpsr & 0xF]);
 
+  cycles_ref = cycles_remaining;
   return cpu_alert;
 }
 
-template<AccMode mode, AddrMode addr_mode>
-inline cpu_alert_type exec_thumb_block_mem(u32 rn, u32 reglist, s32 &cycles_remaining) {
+static inline __attribute__((always_inline)) cpu_alert_type exec_thumb_block_mem_body(
+    u32 rn, u32 reglist, s32 &cycles_ref,
+    AccMode mode, AddrMode addr_mode) {
   cpu_alert_type cpu_alert = CPU_ALERT_NONE;
+  s32 cycles_remaining = cycles_ref;
   // Register register usage stats.
   using_register(arm, rn, memory_base);
   using_register_list(arm, reglist, 16);
@@ -1130,35 +1335,164 @@ inline cpu_alert_type exec_thumb_block_mem(u32 rn, u32 reglist, s32 &cycles_rema
   if (writeback_first)
     reg[rn] = endaddr;
 
-  thumb_pc_offset(2);  // Advance PC
+  reg[REG_PC] += 2;  // Advance PC (a function: no local pc here)
 
   if (mode == AccLoad) {
-    for (u32 i = 0; i < 8; i++)  {
-      if ((reglist >> i) & 0x01) {
-        load_aligned32(address, reg[i]);
-        address += 4;
-      }
+    for (u32 l = reglist & 0xFF; l; l &= l - 1) {
+      load_aligned32(address, reg[__builtin_ctz(l)]);
+      address += 4;
     }
     if (reglist & (1 << REG_PC)) {
       load_aligned32(address, reg[REG_PC]);
       reg[REG_PC] &= ~0x01;
     }
   } else {
-    for (u32 i = 0; i < 8; i++)  {
-      if ((reglist >> i) & 0x01) {
-        store_aligned32(address, reg[i]);
-        address += 4;
-      }
+    for (u32 l = reglist & 0xFF; l; l &= l - 1) {
+      store_aligned32(address, reg[__builtin_ctz(l)]);
+      address += 4;
     }
     if (reglist & (1 << REG_LR)) {
       store_aligned32(address, reg[REG_LR]);
     }
+    gba_idle_sidefx++;   /* I/O and video stores too (see the ARM body) */
   }
 
   if (!writeback_first)
     reg[rn] = endaddr;
 
+  cycles_ref = cycles_remaining;
   return cpu_alert;
+}
+
+/* Block transfers that stay in one 32 KB page of a mapped region (loads)
+ * or of work RAM (stores) -- the stack, nearly always: the page looked up
+ * once, the cycles charged once (the per-access sum: one region), the
+ * registers copied directly, no alert possible. Everything else (I/O, VRAM,
+ * a page crossing, unmapped memory, the S bit) takes the per-register body,
+ * out of line. The same memory, registers and cycles either way. */
+static inline __attribute__((always_inline)) u8 *blk_fast_ptr(
+    u32 address, u32 numops, AccMode mode) {
+  u32 last = address + 4 * numops - 4;
+  if (address >= 0x10000000 || (address >> 15) != (last >> 15))
+    return NULL;
+  if (mode == AccStore && ((address >> 24) - 2) > 1)
+    return NULL;
+  u8 *map = memory_map_read[address >> 15];
+  return map ? map + (address & 0x7FFF) : NULL;
+}
+
+static inline __attribute__((always_inline)) u32 blk_start(
+    u32 base, u32 endaddr, AddrMode addr_mode) {
+  u32 address = (addr_mode == AddrPreInc)  ? base + 4 :
+                (addr_mode == AddrPostInc) ? base :
+                (addr_mode == AddrPreDec)  ? endaddr : endaddr + 4;
+  return address & ~3U;
+}
+
+/* the fast forms; thumb: the low registers plus PC (load) or LR (store) */
+static inline __attribute__((always_inline)) void exec_block_mem_fast(
+    u32 rn, u32 reglist, s32 &cycles_remaining, AccMode mode, bool writeback,
+    bool thumb, u32 numops, u32 endaddr, u32 address, u8 *p, bool push = false) {
+  bool wrbck_base = (1 << rn) & reglist;
+  bool base_first = (((1 << rn) - 1) & reglist) == 0;
+  bool writeback_first = (mode == AccLoad) || !(wrbck_base && base_first);
+
+  if (writeback && writeback_first)
+    reg[rn] = endaddr;
+  reg[REG_PC] += thumb ? 2 : 4;
+  cycles_remaining -= numops * ws_cyc_seq[address >> 24][1];
+
+  if (thumb) {
+    for (u32 l = reglist & 0xFF; l; l &= l - 1, p += 4) {
+      if (mode == AccLoad)
+        reg[__builtin_ctz(l)] = readaddress32(p, 0);
+      else
+        address32(p, 0) = reg[__builtin_ctz(l)];
+    }
+    if (mode == AccLoad && (reglist & (1 << REG_PC)))
+      reg[REG_PC] = readaddress32(p, 0) & ~0x01;
+    if (mode == AccStore && (reglist & (1 << REG_LR)))
+      address32(p, 0) = reg[REG_LR];
+  } else {
+    for (u32 l = reglist; l; l &= l - 1, p += 4) {
+      u32 i = __builtin_ctz(l);
+      if (mode == AccLoad)
+        reg[i] = readaddress32(p, 0);
+      else
+        address32(p, 0) = (i == REG_PC) ? reg[REG_PC] + 4 : reg[i];
+    }
+  }
+  /* a Thumb push into the window below a calling poll loop's sp is not a
+   * side effect: that loop's probe compares those bytes (gba_idle.c). A
+   * push writes just below the sp it finds, at or under the probe's, so
+   * its start is the whole test. GCC: Thumb push only -- the test at every
+   * block-store site grew execute_arm by 300 bytes, 19 more spills. */
+  if (mode == AccStore)
+    gba_idle_sidefx += (push && address - gba_idle_stk_lo < 64u) ? 0 : numops;
+
+  if (writeback && !writeback_first)
+    reg[rn] = endaddr;
+}
+
+/* The cycle count goes in by value and comes back in the low word, the
+ * alert in the high word (r0:r1): a reference would make execute_arm's
+ * cycles_remaining addressable, kept in memory and stored after every
+ * instruction. */
+static __attribute__((noinline)) u64 exec_arm_block_mem_rt(
+    u32 rn, u32 reglist, s32 cycles,
+    AccMode mode, bool writeback, bool sbit, AddrMode addr_mode) {
+  cpu_alert_type a = exec_arm_block_mem_body(rn, reglist, cycles, mode, writeback, sbit, addr_mode);
+  return (u32)cycles | ((u64)a << 32);
+}
+
+template<AccMode mode, bool writeback, bool sbit, AddrMode addr_mode>
+static inline cpu_alert_type exec_arm_block_mem(u32 rn, u32 reglist, s32 &cycles_remaining) {
+  /* the forms compilers emit: STMDB rn! (push), LDMIA rn! (pop), LDMIA,
+   * STMIA, STMIA rn!, LDMDB (ARM SDT's frame-pointer return) */
+  const bool common = !sbit &&
+    ((mode == AccStore && writeback && addr_mode == AddrPreDec) ||
+     (mode == AccLoad  && addr_mode == AddrPostInc) ||
+     (mode == AccStore && addr_mode == AddrPostInc) ||
+     (mode == AccLoad  && !writeback && addr_mode == AddrPreDec));
+  if (common) {
+    u32 numops = bit_count[reglist >> 8] + bit_count[reglist & 0xFF];
+    s32 addr_off = (addr_mode == AddrPreInc || addr_mode == AddrPostInc) ? 4 : -4;
+    u32 endaddr = reg[rn] + addr_off * numops;
+    u32 address = blk_start(reg[rn], endaddr, addr_mode);
+    u8 *p = blk_fast_ptr(address, numops, mode);
+    if (p) {
+      exec_block_mem_fast(rn, reglist, cycles_remaining, mode, writeback, false,
+                          numops, endaddr, address, p);
+      return CPU_ALERT_NONE;
+    }
+  }
+  u64 r = exec_arm_block_mem_rt(rn, reglist, cycles_remaining, mode, writeback, sbit, addr_mode);
+  cycles_remaining = (s32)(u32)r;
+  return (cpu_alert_type)(r >> 32);
+}
+
+static __attribute__((noinline)) u64 exec_thumb_block_mem_rt(
+    u32 rn, u32 reglist, s32 cycles, AccMode mode, AddrMode addr_mode) {
+  cpu_alert_type a = exec_thumb_block_mem_body(rn, reglist, cycles, mode, addr_mode);
+  return (u32)cycles | ((u64)a << 32);
+}
+
+template<AccMode mode, AddrMode addr_mode>
+static inline cpu_alert_type exec_thumb_block_mem(u32 rn, u32 reglist, s32 &cycles_remaining) {
+  u32 numops = bit_count[reglist & 0xFF] + (bit_count[reglist >> 8] ? 1 : 0);
+  s32 addr_off = (addr_mode == AddrPreInc || addr_mode == AddrPostInc) ? 4 : -4;
+  u32 endaddr = reg[rn] + addr_off * numops;
+  u32 address = blk_start(reg[rn], endaddr, addr_mode);
+  u8 *p = blk_fast_ptr(address, numops, mode);
+  if (p) {
+    exec_block_mem_fast(rn, reglist, cycles_remaining, mode, true, true,
+                        numops, endaddr, address, p,
+                        mode == AccStore && addr_mode == AddrPreDec);
+    return CPU_ALERT_NONE;
+  }
+  u64 r = exec_thumb_block_mem_rt(rn, reglist, cycles_remaining, mode, addr_mode);
+  cycles_remaining = (s32)(u32)r;
+  return (cpu_alert_type)(r >> 32);
 }
 
 #define arm_swap(type)                                                        \
@@ -1167,8 +1501,8 @@ inline cpu_alert_type exec_thumb_block_mem(u32 rn, u32 reglist, s32 &cycles_rema
   u32 temp;                                                                   \
   load_memory_##type(reg[rn], temp);                                          \
   store_memory_##type(reg[rn], reg[rm]);                                      \
-  reg[rd] = temp;                                                             \
   arm_pc_offset(4);                                                           \
+  arm_write_rd(temp + ((rd == REG_PC) << 2));                                 \
 }                                                                             \
 
 // Types: add_sub, add_sub_imm, alu_op, imm
@@ -1386,7 +1720,7 @@ inline cpu_alert_type exec_thumb_block_mem(u32 rn, u32 reglist, s32 &cycles_rema
   thumb_pc_offset(-2);                                                        \
   if(rd == 15)                                                                \
   {                                                                           \
-    reg[REG_PC] = dest & ~0x01;                                               \
+    reg[REG_PC] = pc = dest & ~0x01;                                          \
   }                                                                           \
   else                                                                        \
   {                                                                           \
@@ -1415,7 +1749,7 @@ inline cpu_alert_type exec_thumb_block_mem(u32 rn, u32 reglist, s32 &cycles_rema
   {                                                                           \
     thumb_pc_offset(2);                                                       \
   }                                                                           \
-  cycles_remaining -= ws_cyc_nseq[reg[REG_PC] >> 24][0];                      \
+  cycles_remaining -= ws_cyc_nseq[pc >> 24][0];                               \
 }                                                                             \
 
 // When a mode change occurs from non-FIQ to non-FIQ retire the current
@@ -1436,6 +1770,15 @@ const u32 cpu_modes[16] =
 // shadowing it since it has a constant 1bit represenation.
 
 u32 instruction_count = 0;
+#ifdef GBA_PCHIST
+extern "C" int gba_pchist_on;
+extern "C" void gba_pchist_hit(u32 pc, int thumb);
+#endif
+#ifdef GBA_ICOUNT
+/* ARM + Thumb instructions interpreted (the M4A HLE's blocks not included):
+ * host REC/icount lines, device PROF/cpi */
+u32 gba_icount;
+#endif
 
 void set_cpu_mode(cpu_mode_type new_mode)
 {
@@ -1469,8 +1812,12 @@ void set_cpu_mode(cpu_mode_type new_mode)
   reg[CPU_MODE] = new_mode;
 }
 
+/* IME is one bit (bit 0): a write with bit 0 clear turns interrupts off
+ * whatever else it carries (WarioWare: Twisted! wrote 0xF200 and kept taking
+ * them, into a reset loop). Tested here, not masked at the write: the same
+ * instruction count where it runs. */
 #define cpu_has_interrupt()                                 \
-  (!(reg[REG_CPSR] & 0x80) && read_ioreg(REG_IME) &&        \
+  (!(reg[REG_CPSR] & 0x80) && (read_ioreg(REG_IME) & 1) &&  \
     (read_ioreg(REG_IE) & read_ioreg(REG_IF)))
 
 // Returns whether the CPU has a pending interrupt.
@@ -1530,11 +1877,403 @@ u8 *memory_map_read [8 * 1024];
 u16 oam_ram[512];
 u16 palette_ram[512];
 u16 palette_ram_converted[512];
+/* palette_ram_converted entries written since video.cc's effect table read
+ * them (a bit per entry; the palette writers set it) */
+#ifndef HOST_BUILD
+__attribute__((section(".gba_tail_bss")))
+#endif
+u32 palette_changed[16];
 u8 ewram[GBA_EWRAM_ALLOC];
 u8 iwram[GBA_IWRAM_ALLOC];
 u8 vram[1024 * 96];
 u16 io_registers[512];
 #endif
+
+/* Cold cpu.o code (power-on, savestates) goes to the XIP flash with the
+ * rest of the cold code (ld/gba_core.ld .xip_gba), not to ITCM with the
+ * interpreter; gba.xip is cached before reset_gba() runs. */
+#ifndef HOST_BUILD
+#define GBA_CPU_COLD __attribute__((section(".gba_cold_text")))
+#else
+#define GBA_CPU_COLD
+#endif
+
+/* bit nzcv (n<<3 | z<<2 | c<<1 | v) of arm_cond_pass[cond]: the ARM condition
+ * passes. EQ NE CS CC MI PL VS VC HI LS GE LT GT LE AL NV */
+static const u16 arm_cond_pass[16] = {
+  0xF0F0, 0x0F0F, 0xCCCC, 0x3333, 0xFF00, 0x00FF, 0xAAAA, 0x5555, 0x0C0C, 0xF3F3, 0xAA55, 0x55AA, 0x0A05, 0xF5FA, 0xFFFF, 0x0000
+};
+
+/* The end of every Thumb handler (threaded dispatch, see thumb_tbl).
+ *
+ * THUMB_NEXT_JUMP, after an instruction that may have moved the PC anywhere
+ * (branches, BL, BX, POP {pc}, a hi-register op writing the PC): the cycle
+ * charge, the idle head, the cycles left (an alert is folded in:
+ * CPU_ALERT_OR), then -- the PC still on the fetched page and even -- the
+ * next opcode and the jump to its handler; anything else goes the slow way
+ * through thumb_loop_pc.
+ *
+ * THUMB_NEXT, after every other instruction (the PC moved on by 2): first
+ * the page test (a new page, or an odd PC, takes thumb_post, the full
+ * path), then the fetch charge from fetch_row -- this page's wait-state row,
+ * the same entry the full charge computes from the PC -- the cycles left,
+ * the next opcode. No idle-head test: a poll loop's head is reached by its
+ * branch on every pass (the ARM loop tests it only after jumps too). ~8
+ * fewer instructions per Thumb instruction.
+ *
+ * Host debug builds that hook the fetch (PC histogram, M4A instruction
+ * count) take the shared copy. */
+#if defined(GBA_PCHIST) || defined(M4A_COUNT_INSNS) || defined(TRACE_INSTRUCTIONS) || \
+    defined(GBA_THUMB_OPHIST)
+#define THUMB_NEXT() goto thumb_post
+#define THUMB_NEXT_JUMP() goto thumb_post
+#else
+#ifdef GBA_ICOUNT
+#define THUMB_ICOUNT() gba_icount++
+#else
+#define THUMB_ICOUNT()
+#endif
+#define THUMB_NEXT_JUMP()                                                     \
+  {                                                                           \
+    PC_CHECK();                                                               \
+    cycles_remaining -= ws_cyc_seq[(pc >> 24) & 0xF][0];                      \
+    THUMB_ICOUNT();                                                           \
+    if (__builtin_expect(pc == idle_pc, 0))                                   \
+      goto thumb_idle;                                                        \
+    if (__builtin_expect(cycles_remaining <= 0, 0))                           \
+      goto thumb_out;                                                         \
+    if (__builtin_expect(((pc >> 15) != pc_region) | (pc & 1), 0))            \
+      goto thumb_loop_pc;                                                     \
+    opcode = readaddress16(pc_address_block, (pc & 0x7FFF));                  \
+    goto *thumb_tbl[opcode >> 8];                                             \
+  }
+#define THUMB_NEXT()                                                          \
+  {                                                                           \
+    PC_CHECK();                                                               \
+    if (__builtin_expect(((pc >> 15) != pc_region) | (pc & 1), 0))            \
+      goto thumb_post;                                                        \
+    cycles_remaining -= fetch_row[0];                                         \
+    THUMB_ICOUNT();                                                           \
+    if (__builtin_expect(cycles_remaining <= 0, 0))                           \
+      goto thumb_out;                                                         \
+    opcode = readaddress16(pc_address_block, (pc & 0x7FFF));                  \
+    goto *thumb_tbl[opcode >> 8];                                             \
+  }
+#endif
+
+#ifdef GBA_ARM_OPHIST
+/* host debug build (HOST_EXTRA_DEFS=-DGBA_ARM_OPHIST): executed ARM
+ * instructions per opcode group (bits 27-20), printed at exit
+ * (tools/gba_fetch_align.py) */
+static unsigned long long arm_ophist[256];
+static void arm_ophist_dump(void)
+{
+  unsigned long long t = 0;
+  for (int i = 0; i < 256; i++) t += arm_ophist[i];
+  for (int i = 0; i < 256; i++)
+    if (arm_ophist[i])
+      fprintf(stderr, "ARMOP %02x %llu %.5f\n", i, arm_ophist[i], (double)arm_ophist[i] / t);
+}
+static int arm_ophist_init = (atexit(arm_ophist_dump), 0);
+#endif
+
+#ifdef GBA_THUMB_OPHIST
+/* host debug build (HOST_EXTRA_DEFS=-DGBA_THUMB_OPHIST): executed Thumb
+ * instructions per opcode group (opcode >> 8), printed at exit */
+static unsigned long long thumb_ophist[256];
+static void thumb_ophist_dump(void)
+{
+  unsigned long long t = 0;
+  for (int i = 0; i < 256; i++) t += thumb_ophist[i];
+  for (int i = 0; i < 256; i++)
+    if (thumb_ophist[i])
+      fprintf(stderr, "THOP %02x %llu %.5f\n", i, thumb_ophist[i], (double)thumb_ophist[i] / t);
+}
+static int thumb_ophist_init = (atexit(thumb_ophist_dump), 0);
+#endif
+
+/* LDR/STR (ARM single data transfers, opcode bits 27-20 0x40-0x7F) out of
+ * execute_arm: the same macro bodies, called for the rare forms (ARM_SDT_COLD
+ * below: post-indexed down, the T forms, pre-indexed down with writeback...:
+ * none above 0.05% of any game's ARM instructions in a 150-game set), so
+ * their ~5 KB of inlined memory paths leave ITCM; in the flash, with the
+ * other cold code. The cycle count goes in by value and comes back in r0,
+ * the alert in r1 (as exec_arm_block_mem_rt); an alert has already biased
+ * the count here (CPU_ALERT_OR), so the caller only records it. The carry is
+ * read by the register-offset forms (RRX). */
+static __attribute__((noinline)) GBA_CPU_COLD u64 arm_sdt_cold(
+    u32 opcode, u32 pc, s32 cycles_remaining, u32 c_flag) {
+  cpu_alert_type cpu_alert = CPU_ALERT_NONE;
+  switch ((opcode >> 20) & 0xFF) {
+    case 0x40:
+      /* STR rd, [rn], -imm */
+      arm_access_memory(store, no_op, imm, u32, yes, - offset);
+      break;
+    case 0x41:
+      /* LDR rd, [rn], -imm */
+      arm_access_memory(load, no_op, imm, u32, yes, - offset);
+      break;
+    case 0x42:
+      /* STRT rd, [rn], -imm */
+      arm_access_memory(store, no_op, imm, u32, yes, - offset);
+      break;
+    case 0x43:
+      /* LDRT rd, [rn], -imm */
+      arm_access_memory(load, no_op, imm, u32, yes, - offset);
+      break;
+    case 0x44:
+      /* STRB rd, [rn], -imm */
+      arm_access_memory(store, no_op, imm, u8, yes, - offset);
+      break;
+    case 0x45:
+      /* LDRB rd, [rn], -imm */
+      arm_access_memory(load, no_op, imm, u8, yes, - offset);
+      break;
+    case 0x46:
+      /* STRBT rd, [rn], -imm */
+      arm_access_memory(store, no_op, imm, u8, yes, - offset);
+      break;
+    case 0x47:
+      /* LDRBT rd, [rn], -imm */
+      arm_access_memory(load, no_op, imm, u8, yes, - offset);
+      break;
+    case 0x48:
+      /* STR rd, [rn], +imm */
+      arm_access_memory(store, no_op, imm, u32, yes, + offset);
+      break;
+    case 0x49:
+      /* LDR rd, [rn], +imm */
+      arm_access_memory(load, no_op, imm, u32, yes, + offset);
+      break;
+    case 0x4A:
+      /* STRT rd, [rn], +imm */
+      arm_access_memory(store, no_op, imm, u32, yes, + offset);
+      break;
+    case 0x4B:
+      /* LDRT rd, [rn], +imm */
+      arm_access_memory(load, no_op, imm, u32, yes, + offset);
+      break;
+    case 0x4C:
+      /* STRB rd, [rn], +imm */
+      arm_access_memory(store, no_op, imm, u8, yes, + offset);
+      break;
+    case 0x4D:
+      /* LDRB rd, [rn], +imm */
+      arm_access_memory(load, no_op, imm, u8, yes, + offset);
+      break;
+    case 0x4E:
+      /* STRBT rd, [rn], +imm */
+      arm_access_memory(store, no_op, imm, u8, yes, + offset);
+      break;
+    case 0x4F:
+      /* LDRBT rd, [rn], +imm */
+      arm_access_memory(load, no_op, imm, u8, yes, + offset);
+      break;
+    case 0x50:
+      /* STR rd, [rn - imm] */
+      arm_access_memory(store, - offset, imm, u32, no, no_op);
+      break;
+    case 0x51:
+      /* LDR rd, [rn - imm] */
+      arm_access_memory(load, - offset, imm, u32, no, no_op);
+      break;
+    case 0x52:
+      /* STR rd, [rn - imm]! */
+      arm_access_memory(store, - offset, imm, u32, yes, no_op);
+      break;
+    case 0x53:
+      /* LDR rd, [rn - imm]! */
+      arm_access_memory(load, - offset, imm, u32, yes, no_op);
+      break;
+    case 0x54:
+      /* STRB rd, [rn - imm] */
+      arm_access_memory(store, - offset, imm, u8, no, no_op);
+      break;
+    case 0x55:
+      /* LDRB rd, [rn - imm] */
+      arm_access_memory(load, - offset, imm, u8, no, no_op);
+      break;
+    case 0x56:
+      /* STRB rd, [rn - imm]! */
+      arm_access_memory(store, - offset, imm, u8, yes, no_op);
+      break;
+    case 0x57:
+      /* LDRB rd, [rn - imm]! */
+      arm_access_memory(load, - offset, imm, u8, yes, no_op);
+      break;
+    case 0x58:
+      /* STR rd, [rn + imm] */
+      arm_access_memory(store, + offset, imm, u32, no, no_op);
+      break;
+    case 0x59:
+      /* LDR rd, [rn + imm] */
+      arm_access_memory(load, + offset, imm, u32, no, no_op);
+      break;
+    case 0x5A:
+      /* STR rd, [rn + imm]! */
+      arm_access_memory(store, + offset, imm, u32, yes, no_op);
+      break;
+    case 0x5B:
+      /* LDR rd, [rn + imm]! */
+      arm_access_memory(load, + offset, imm, u32, yes, no_op);
+      break;
+    case 0x5C:
+      /* STRB rd, [rn + imm] */
+      arm_access_memory(store, + offset, imm, u8, no, no_op);
+      break;
+    case 0x5D:
+      /* LDRB rd, [rn + imm] */
+      arm_access_memory(load, + offset, imm, u8, no, no_op);
+      break;
+    case 0x5E:
+      /* STRB rd, [rn + imm]! */
+      arm_access_memory(store, + offset, imm, u8, yes, no_op);
+      break;
+    case 0x5F:
+      /* LDRBT rd, [rn + imm]! */
+      arm_access_memory(load, + offset, imm, u8, yes, no_op);
+      break;
+    case 0x60:
+      /* STR rd, [rn], -reg_op */
+      arm_access_memory(store, no_op, reg, u32, yes, - reg_offset);
+      break;
+    case 0x61:
+      /* LDR rd, [rn], -reg_op */
+      arm_access_memory(load, no_op, reg, u32, yes, - reg_offset);
+      break;
+    case 0x62:
+      /* STRT rd, [rn], -reg_op */
+      arm_access_memory(store, no_op, reg, u32, yes, - reg_offset);
+      break;
+    case 0x63:
+      /* LDRT rd, [rn], -reg_op */
+      arm_access_memory(load, no_op, reg, u32, yes, - reg_offset);
+      break;
+    case 0x64:
+      /* STRB rd, [rn], -reg_op */
+      arm_access_memory(store, no_op, reg, u8, yes, - reg_offset);
+      break;
+    case 0x65:
+      /* LDRB rd, [rn], -reg_op */
+      arm_access_memory(load, no_op, reg, u8, yes, - reg_offset);
+      break;
+    case 0x66:
+      /* STRBT rd, [rn], -reg_op */
+      arm_access_memory(store, no_op, reg, u8, yes, - reg_offset);
+      break;
+    case 0x67:
+      /* LDRBT rd, [rn], -reg_op */
+      arm_access_memory(load, no_op, reg, u8, yes, - reg_offset);
+      break;
+    case 0x68:
+      /* STR rd, [rn], +reg_op */
+      arm_access_memory(store, no_op, reg, u32, yes, + reg_offset);
+      break;
+    case 0x69:
+      /* LDR rd, [rn], +reg_op */
+      arm_access_memory(load, no_op, reg, u32, yes, + reg_offset);
+      break;
+    case 0x6A:
+      /* STRT rd, [rn], +reg_op */
+      arm_access_memory(store, no_op, reg, u32, yes, + reg_offset);
+      break;
+    case 0x6B:
+      /* LDRT rd, [rn], +reg_op */
+      arm_access_memory(load, no_op, reg, u32, yes, + reg_offset);
+      break;
+    case 0x6C:
+      /* STRB rd, [rn], +reg_op */
+      arm_access_memory(store, no_op, reg, u8, yes, + reg_offset);
+      break;
+    case 0x6D:
+      /* LDRB rd, [rn], +reg_op */
+      arm_access_memory(load, no_op, reg, u8, yes, + reg_offset);
+      break;
+    case 0x6E:
+      /* STRBT rd, [rn], +reg_op */
+      arm_access_memory(store, no_op, reg, u8, yes, + reg_offset);
+      break;
+    case 0x6F:
+      /* LDRBT rd, [rn], +reg_op */
+      arm_access_memory(load, no_op, reg, u8, yes, + reg_offset);
+      break;
+    case 0x70:
+      /* STR rd, [rn - reg_op] */
+      arm_access_memory(store, - reg_offset, reg, u32, no, no_op);
+      break;
+    case 0x71:
+      /* LDR rd, [rn - reg_op] */
+      arm_access_memory(load, - reg_offset, reg, u32, no, no_op);
+      break;
+    case 0x72:
+      /* STR rd, [rn - reg_op]! */
+      arm_access_memory(store, - reg_offset, reg, u32, yes, no_op);
+      break;
+    case 0x73:
+      /* LDR rd, [rn - reg_op]! */
+      arm_access_memory(load, - reg_offset, reg, u32, yes, no_op);
+      break;
+    case 0x74:
+      /* STRB rd, [rn - reg_op] */
+      arm_access_memory(store, - reg_offset, reg, u8, no, no_op);
+      break;
+    case 0x75:
+      /* LDRB rd, [rn - reg_op] */
+      arm_access_memory(load, - reg_offset, reg, u8, no, no_op);
+      break;
+    case 0x76:
+      /* STRB rd, [rn - reg_op]! */
+      arm_access_memory(store, - reg_offset, reg, u8, yes, no_op);
+      break;
+    case 0x77:
+      /* LDRB rd, [rn - reg_op]! */
+      arm_access_memory(load, - reg_offset, reg, u8, yes, no_op);
+      break;
+    case 0x78:
+      /* STR rd, [rn + reg_op] */
+      arm_access_memory(store, + reg_offset, reg, u32, no, no_op);
+      break;
+    case 0x79:
+      /* LDR rd, [rn + reg_op] */
+      arm_access_memory(load, + reg_offset, reg, u32, no, no_op);
+      break;
+    case 0x7A:
+      /* STR rd, [rn + reg_op]! */
+      arm_access_memory(store, + reg_offset, reg, u32, yes, no_op);
+      break;
+    case 0x7B:
+      /* LDR rd, [rn + reg_op]! */
+      arm_access_memory(load, + reg_offset, reg, u32, yes, no_op);
+      break;
+    case 0x7C:
+      /* STRB rd, [rn + reg_op] */
+      arm_access_memory(store, + reg_offset, reg, u8, no, no_op);
+      break;
+    case 0x7D:
+      /* LDRB rd, [rn + reg_op] */
+      arm_access_memory(load, + reg_offset, reg, u8, no, no_op);
+      break;
+    case 0x7E:
+      /* STRB rd, [rn + reg_op]! */
+      arm_access_memory(store, + reg_offset, reg, u8, yes, no_op);
+      break;
+    case 0x7F:
+      /* LDRBT rd, [rn + reg_op]! */
+      arm_access_memory(load, + reg_offset, reg, u8, yes, no_op);
+      break;
+  }
+  return (u32)cycles_remaining | ((u64)cpu_alert << 32);
+}
+
+/* the forms sent to arm_sdt_cold; host builds with -DGBA_SDT_COLD_ALL send
+ * all 64 (the A/B then exercises this call on the common forms too) */
+#define ARM_SDT_COLD()                                                        \
+  {                                                                           \
+    u64 _r = arm_sdt_cold(opcode, pc, cycles_remaining, c_flag);              \
+    cycles_remaining = (s32)(u32)_r;                                          \
+    cpu_alert |= (cpu_alert_type)(_r >> 32);                                  \
+    pc = reg[REG_PC];                                                         \
+  }                                                                           \
 
 void execute_arm(u32 cycles)
 {
@@ -1543,10 +2282,21 @@ void execute_arm(u32 cycles)
   u32 n_flag, z_flag, c_flag, v_flag;
   u32 pc_region = (reg[REG_PC] >> 15);
   u8 *pc_address_block = memory_map_read[pc_region];
+  /* the wait states of the PC's region (its ws_cyc_seq row): the fetch
+   * charge of a sequential Thumb instruction (THUMB_NEXT); the live table,
+   * so a WAITCNT write still counts at once */
+  const u8 *fetch_row = ws_cyc_seq[(pc_region >> 9) & 0xF];
   u32 new_pc_region;
   s32 cycles_remaining;
   u32 update_ret;
   cpu_alert_type cpu_alert;
+  u32 pc = reg[REG_PC];     /* a copy of reg[REG_PC] (arm_pc_offset) */
+  /* a copy of idle_loop_target_pc: inside the loops only gba_idle_head
+   * changes it (a disarm); events and the menu change it outside them, so it
+   * is reloaded at every loop entry and after gba_idle_head */
+  u32 idle_pc = idle_loop_target_pc;
+  u32 next_pc = 0;          /* ARM: the PC after the instruction unless it jumps */
+  u32 arm_step = 4;         /* 4; 1 tests the special PCs after every instruction */
 #ifdef M4A_HLE_VERIFY
   int m4a_in_block = 0;
   s32 m4a_cyc_before = 0;
@@ -1574,6 +2324,8 @@ cpu_loop_top:
         * block's. */
        m4a_irq_raises++;
 #endif
+       if (idle_loop_cond == IDLE_COND_GENERIC)
+          gba_idle_event(0xFFFFFFFFu, 0);   /* an event while halted */
        u32 ret = update_gba(cycles_remaining);
        if (completed_frame(ret))
           return;
@@ -1584,40 +2336,130 @@ cpu_loop_top:
     cpu_alert = CPU_ALERT_NONE;
     extract_flags();
 
+    /* The special PCs (the idle skip's loop head, the M4A mixer's entry, the
+     * cheat hook) are tested only after a JUMP -- an instruction that left
+     * the PC anywhere but at the next one -- and at every entry into the
+     * loop, as gw-arcade-core's M68K_HOOKS_ON_BRANCH: a routine's entry and a
+     * loop's head are reached by a jump, so the instructions in between pay
+     * nothing (the M4A compare alone, made before every ARM instruction, was
+     * ~3% of the device's time in a game without M4A). With the cheats or
+     * the per-game idle tables, whose PCs may sit in straight-line code,
+     * every instruction is tested, as before: next_pc = PC + 1 then, which
+     * no instruction leaves the PC at (the special PCs are aligned anyway).
+     * Thumb has no M4A hook, so its one compare stays after every
+     * instruction. The test sits at the top of the ARM loop: the PC is not
+     * where the last instruction would have left it (a jump; or an entry,
+     * next_pc = 0xFFFFFFFF). */
+    arm_step = (idle_loop_cond == IDLE_COND_GENERIC) ? 4 : 1;
+
     if(reg[REG_CPSR] & 0x20)
       goto thumb_loop;
 
+    next_pc = 0xFFFFFFFFu;      /* an entry: test the special PCs */
     do
     {
 arm_loop:
+       pc = reg[REG_PC];        /* an entry (the loop's own back edge skips this) */
+       idle_pc = idle_loop_target_pc;
+arm_loop_pc:
 
-       collapse_flags();
+       /* LAZY FLAGS: n/z/c/v live in locals and reach reg[REG_CPSR] only
+        * where something reads its flag bits (collapse_flags at MRS, MSR, SWI,
+        * the M4A HLE, the BX to ARM, before every event and every alert); a
+        * collapse before EVERY instruction was ~12% of the device's time
+        * (Kirby, PC sampler, 2026-11-14). The cheat hook is checked with the
+        * idle target after each instruction (IDLE_COND_CHEAT, below). */
 
-       /* Process cheats if we are about to execute the cheat hook */
-       if (reg[REG_PC] == cheat_master_hook)
-          process_cheats();
+       /* The special PCs, after a jump or at an entry (see above).
+        * GCC: the expect keeps the no-jump path straight; the block once sat
+        * in the post path with a goto into it from the entry, and GCC
+        * merged the loop's tail behind three taken branches and a spill per
+        * instruction (+10% device time in the interpreter, Tony Hawk):
+        * re-check the disassembly if this moves. */
+       if (__builtin_expect(pc != next_pc, 0))
+       {
+#if defined(GBA_M4A_HLE) && !defined(M4A_HLE_VERIFY)
+          /* M4A's software mixer, run natively instead of interpreted.
+           *
+           * Nearly every commercial GBA game mixes its PCM audio on the guest
+           * CPU, with an ARM routine the sound library copies into IWRAM at
+           * boot -- 37% of every guest instruction in Final Fantasy Tactics
+           * Advance. m4a_hle_execute() is a transliteration of the exact
+           * block, byte-matched before it is trusted: same arithmetic, same
+           * memory writes, the same guest CYCLES. It declines (0) on anything
+           * it is not sure of, and the block is interpreted as before.
+           *
+           * Resuming at m4a_resume, not skip_instruction, is deliberate: the
+           * block's last instruction has already paid its own fetch, and
+           * skip_instruction would charge it a second time. */
+          if (pc == m4a_hook_pc)
+          {
+             s32 m4a_cycles = cycles_remaining;
+             collapse_flags();   /* the CPSR as the block's first instruction saw it */
+             /* copies: passing the flags' own addresses kept all four in
+              * memory for the whole interpreter */
+             u32 m4a_n = n_flag, m4a_z = z_flag, m4a_c = c_flag, m4a_v = v_flag;
+             int m4a_rc = m4a_hle_execute(reg, &m4a_cycles,
+                                          &m4a_n, &m4a_z, &m4a_c, &m4a_v);
+             n_flag = m4a_n; z_flag = m4a_z; c_flag = m4a_c; v_flag = m4a_v;
+             /*   1  it finished           -> carry on at the block's exit
+              *   2  it gave way mid-block -> an interrupt, a halt or a DMA stall
+              *                               took the PC; drive from there
+              *   3  the frame ended       -> return, exactly as this loop would
+              *   0  it declined           -> interpret the block */
+             if (m4a_rc == 1)
+             {
+                cycles_remaining = m4a_cycles;
+                reg[REG_PC] = pc = m4a_hook_exit_pc;
+                next_pc = 0xFFFFFFFFu;     /* the exit PC is tested next */
+                goto m4a_resume;
+             }
+             if (m4a_rc == 2)
+             {
+                cycles_remaining = m4a_cycles;   /* PC was set by the block */
+                goto cpu_loop_top;
+             }
+             if (m4a_rc == 3)
+                return;
+          }
+          /* A game's native routine (src/hle, gba_hle.h), entered when a
+           * jump lands in it, as the M4A mixer's is; it resumes like the
+           * mixer. */
+          if (pc - game_hle_pc < game_hle_size)
+          {
+             u64 hr = game_hle_fn(pc, cycles_remaining,
+                                   (n_flag << 3) | (z_flag << 2) | (c_flag << 1) | v_flag);
+             if (hr >> 32)
+             {
+                u32 f = (u32)(hr >> 32);
+                cycles_remaining = (s32)(u32)hr;
+                n_flag = (f >> 4) & 1; z_flag = (f >> 3) & 1;
+                c_flag = (f >> 2) & 1; v_flag = (f >> 1) & 1;
+                pc = reg[REG_PC];
+                next_pc = 0xFFFFFFFFu;     /* the PC it stopped at is tested next */
+                goto m4a_resume;
+             }
+          }
+#endif
+          /* idle_loop_cond: GENERIC proves and skips the poll loop's passes
+           * (gba_idle.c); CHEAT is about to execute the cheat hook; the
+           * per-game tables' ALWAYS / WHEN_NE burn the slice (WHEN_NE only
+           * while the compare says it will loop, see cpu.h). */
+          if (pc == idle_pc) {
+             if (idle_loop_cond == IDLE_COND_GENERIC) {
+                cycles_remaining = gba_idle_head(cycles_remaining, n_flag, z_flag, c_flag, v_flag);
+                idle_pc = idle_loop_target_pc;
+             }
+             else if (idle_loop_cond == IDLE_COND_CHEAT)
+                process_cheats();
+             else if (idle_loop_cond == IDLE_COND_ALWAYS || z_flag == 0) {
+                cycles_remaining = 0;
+                break;                  /* to the event, as the slice ends */
+             }
+          }
+       }
 
-#ifdef GBA_M4A_HLE
-       /* M4A's software mixer, run natively instead of interpreted.
-        *
-        * Nearly every commercial GBA game mixes its PCM audio on the guest CPU,
-        * with an ARM routine the sound library copies into IWRAM at boot. On a
-        * microcontroller that one routine is the most expensive thing here — 37%
-        * of every guest instruction in Final Fantasy Tactics Advance, and a
-        * per-frame CONSTANT, because the music mixes the same amount of audio
-        * whatever is on screen.
-        *
-        * m4a_hle_execute() is a transliteration of the exact block, byte-matched
-        * before it is trusted: same arithmetic, same memory writes, and the same
-        * guest CYCLES, which are charged and not saved. The guest's timeline does
-        * not move; only the host's work does. It declines (0) on anything it is
-        * not sure of, and then we interpret the block as we always did.
-        *
-        * Resuming at m4a_resume, not skip_instruction, is deliberate: the block's
-        * last instruction has already paid its own fetch, and skip_instruction
-        * would charge it a second time — one cycle per block, which would show up
-        * as music that slowly drifts and nothing else. */
-#ifdef M4A_HLE_VERIFY
+#if defined(GBA_M4A_HLE) && defined(M4A_HLE_VERIFY)
        /* Verify build: let the INTERPRETER run the block, and remember the state
         * it started from. The comparison happens at the exit PC below. */
        if (reg[REG_PC] == m4a_hook_pc)
@@ -1631,39 +2473,7 @@ arm_loop:
           m4a_cyc_before = cycles_remaining;
           m4a_blk_insns++;
        }
-#else
-       if (reg[REG_PC] == m4a_hook_pc)
-       {
-          s32 m4a_cycles = cycles_remaining;
-          int m4a_rc = m4a_hle_execute(reg, &m4a_cycles,
-                                       &n_flag, &z_flag, &c_flag, &v_flag);
-          /* The block does its own cycle accounting and, when its budget runs out
-           * mid-way, calls update_gba() itself from exactly the instruction this
-           * loop would have stopped at. So there is nothing to reconcile here —
-           * only three ways out.
-           *
-           *   1  it finished          -> carry on at the block's exit
-           *   2  it gave way mid-block -> an interrupt, a halt or a DMA stall took
-           *                               the PC; the interpreter drives from there
-           *   3  the frame ended       -> return, exactly as this loop would
-           *   0  it declined           -> interpret the block, as if none of this
-           *                               were here */
-          if (m4a_rc == 1)
-          {
-             cycles_remaining = m4a_cycles;
-             reg[REG_PC] = m4a_hook_exit_pc;
-             goto m4a_resume;
-          }
-          if (m4a_rc == 2)
-          {
-             cycles_remaining = m4a_cycles;   /* PC was set by the block */
-             goto cpu_loop_top;
-          }
-          if (m4a_rc == 3)
-             return;
-       }
-#endif  /* M4A_HLE_VERIFY */
-#endif  /* GBA_M4A_HLE */
+#endif
 
        /* Execute ARM instruction */
 #ifdef M4A_COUNT_INSNS
@@ -1676,106 +2486,36 @@ arm_loop:
 #endif
        using_instruction(arm);
        check_pc_region();
-       reg[REG_PC] &= ~0x03;
-       opcode = readaddress32(pc_address_block, (reg[REG_PC] & 0x7FFF));
+       if (__builtin_expect(pc & 0x03, 0)) {   /* stored only when misaligned */
+          pc &= ~0x03;
+          reg[REG_PC] = pc;
+       }
+       next_pc = pc + arm_step;  /* where the PC goes unless there is a jump */
+       opcode = readaddress32(pc_address_block, (pc & 0x7FFF));
+#ifdef GBA_PCHIST
+       if (gba_pchist_on > 0)
+          gba_pchist_hit(pc, 0);   /* host: tools/gba_pchist.py */
+#endif
        condition = opcode >> 28;
 
-       switch(condition)
+       /* The condition: AL (most ARM code) goes straight on; any other
+        * looks its NZCV combination up in arm_cond_pass (the same results as
+        * gpSP's 16-way switch, which cost an indirect jump per instruction;
+        * 0xF stays "never"). */
+       if (__builtin_expect(condition != 0xE, 0))
        {
-          case 0x0:
-             /* EQ */
-             if(!z_flag)
-                arm_next_instruction();
-             break;
-          case 0x1:
-             /* NE      */
-             if(z_flag)
-                arm_next_instruction();
-             break;
-          case 0x2:
-             /* CS       */
-             if(!c_flag)
-                arm_next_instruction();
-             break;
-          case 0x3:
-             /* CC       */
-             if(c_flag)
-                arm_next_instruction();
-             break;
-          case 0x4:
-             /* MI       */
-             if(!n_flag)
-                arm_next_instruction();
-             break;
-
-          case 0x5:
-             /* PL       */
-             if(n_flag)
-                arm_next_instruction();
-             break;
-
-          case 0x6:
-             /* VS       */
-             if(!v_flag)
-                arm_next_instruction();
-             break;
-
-          case 0x7:
-             /* VC       */
-             if(v_flag)
-                arm_next_instruction();
-             break;
-
-          case 0x8:
-             /* HI       */
-             if((c_flag == 0) | z_flag)
-                arm_next_instruction();
-             break;
-
-          case 0x9:
-             /* LS       */
-             if(c_flag & (z_flag ^ 1))
-                arm_next_instruction();
-             break;
-
-          case 0xA:
-             /* GE       */
-             if(n_flag != v_flag)
-                arm_next_instruction();
-             break;
-
-          case 0xB:
-             /* LT       */
-             if(n_flag == v_flag)
-                arm_next_instruction();
-             break;
-
-          case 0xC:
-             /* GT       */
-             if(z_flag | (n_flag != v_flag))
-                arm_next_instruction();
-             break;
-
-          case 0xD:
-             /* LE       */
-             if((z_flag == 0) & (n_flag == v_flag))
-                arm_next_instruction();
-             break;
-
-          case 0xE:
-             /* AL       */
-             break;
-
-          case 0xF:
-             /* Reserved - treat as "never" */
+          u32 nzcv = (n_flag << 3) | (z_flag << 2) | (c_flag << 1) | v_flag;
+          if (!((arm_cond_pass[condition] >> nzcv) & 1))
              arm_next_instruction();
-             break;
        }
 
        #ifdef TRACE_INSTRUCTIONS
        interp_trace_instruction(reg[REG_PC], 1);
        #endif
 
+#ifdef GBA_ARM_OPHIST
+       arm_ophist[(opcode >> 20) & 0xFF]++;   /* host: ARM instructions per opcode group */
+#endif
        switch((opcode >> 20) & 0xFF)
        {
           case 0x00:
@@ -2255,9 +2995,9 @@ arm_loop:
                    }
                    else
                    {
-                      reg[REG_PC] = src;
+                      reg[REG_PC] = pc = src;
                    }
-                   cycles_remaining -= ws_cyc_nseq[reg[REG_PC] >> 24][1];
+                   cycles_remaining -= ws_cyc_nseq[src >> 24][1];
                 }
                 else
                 {
@@ -2701,472 +3441,388 @@ arm_loop:
              arm_data_proc_logic_flags(~imm, imm);
              break;
 
-          case 0x40:
-             /* STR rd, [rn], -imm */
-             arm_access_memory(store, no_op, imm, u32, yes, - offset);
-             break;
-
-          case 0x41:
-             /* LDR rd, [rn], -imm */
-             arm_access_memory(load, no_op, imm, u32, yes, - offset);
-             break;
-
-          case 0x42:
-             /* STRT rd, [rn], -imm */
-             arm_access_memory(store, no_op, imm, u32, yes, - offset);
-             break;
-
-          case 0x43:
-             /* LDRT rd, [rn], -imm */
-             arm_access_memory(load, no_op, imm, u32, yes, - offset);
-             break;
-
           case 0x44:
+#ifndef GBA_SDT_COLD_ALL
              /* STRB rd, [rn], -imm */
              arm_access_memory(store, no_op, imm, u8, yes, - offset);
              break;
-
-          case 0x45:
-             /* LDRB rd, [rn], -imm */
-             arm_access_memory(load, no_op, imm, u8, yes, - offset);
-             break;
-
-          case 0x46:
-             /* STRBT rd, [rn], -imm */
-             arm_access_memory(store, no_op, imm, u8, yes, - offset);
-             break;
-
-          case 0x47:
-             /* LDRBT rd, [rn], -imm */
-             arm_access_memory(load, no_op, imm, u8, yes, - offset);
-             break;
+#endif
 
           case 0x48:
+#ifndef GBA_SDT_COLD_ALL
              /* STR rd, [rn], +imm */
              arm_access_memory(store, no_op, imm, u32, yes, + offset);
              break;
+#endif
 
           case 0x49:
+#ifndef GBA_SDT_COLD_ALL
              /* LDR rd, [rn], +imm */
              arm_access_memory(load, no_op, imm, u32, yes, + offset);
              break;
-
-          case 0x4A:
-             /* STRT rd, [rn], +imm */
-             arm_access_memory(store, no_op, imm, u32, yes, + offset);
-             break;
-
-          case 0x4B:
-             /* LDRT rd, [rn], +imm */
-             arm_access_memory(load, no_op, imm, u32, yes, + offset);
-             break;
+#endif
 
           case 0x4C:
+#ifndef GBA_SDT_COLD_ALL
              /* STRB rd, [rn], +imm */
              arm_access_memory(store, no_op, imm, u8, yes, + offset);
              break;
+#endif
 
           case 0x4D:
+#ifndef GBA_SDT_COLD_ALL
              /* LDRB rd, [rn], +imm */
              arm_access_memory(load, no_op, imm, u8, yes, + offset);
              break;
-
-          case 0x4E:
-             /* STRBT rd, [rn], +imm */
-             arm_access_memory(store, no_op, imm, u8, yes, + offset);
-             break;
-
-          case 0x4F:
-             /* LDRBT rd, [rn], +imm */
-             arm_access_memory(load, no_op, imm, u8, yes, + offset);
-             break;
+#endif
 
           case 0x50:
+#ifndef GBA_SDT_COLD_ALL
              /* STR rd, [rn - imm] */
              arm_access_memory(store, - offset, imm, u32, no, no_op);
              break;
+#endif
 
           case 0x51:
+#ifndef GBA_SDT_COLD_ALL
              /* LDR rd, [rn - imm] */
              arm_access_memory(load, - offset, imm, u32, no, no_op);
              break;
-
-          case 0x52:
-             /* STR rd, [rn - imm]! */
-             arm_access_memory(store, - offset, imm, u32, yes, no_op);
-             break;
-
-          case 0x53:
-             /* LDR rd, [rn - imm]! */
-             arm_access_memory(load, - offset, imm, u32, yes, no_op);
-             break;
+#endif
 
           case 0x54:
+#ifndef GBA_SDT_COLD_ALL
              /* STRB rd, [rn - imm] */
              arm_access_memory(store, - offset, imm, u8, no, no_op);
              break;
+#endif
 
           case 0x55:
+#ifndef GBA_SDT_COLD_ALL
              /* LDRB rd, [rn - imm] */
              arm_access_memory(load, - offset, imm, u8, no, no_op);
              break;
-
-          case 0x56:
-             /* STRB rd, [rn - imm]! */
-             arm_access_memory(store, - offset, imm, u8, yes, no_op);
-             break;
-
-          case 0x57:
-             /* LDRB rd, [rn - imm]! */
-             arm_access_memory(load, - offset, imm, u8, yes, no_op);
-             break;
+#endif
 
           case 0x58:
+#ifndef GBA_SDT_COLD_ALL
              /* STR rd, [rn + imm] */
              arm_access_memory(store, + offset, imm, u32, no, no_op);
              break;
+#endif
 
           case 0x59:
+#ifndef GBA_SDT_COLD_ALL
              /* LDR rd, [rn + imm] */
              arm_access_memory(load, + offset, imm, u32, no, no_op);
              break;
-
-          case 0x5A:
-             /* STR rd, [rn + imm]! */
-             arm_access_memory(store, + offset, imm, u32, yes, no_op);
-             break;
+#endif
 
           case 0x5B:
+#ifndef GBA_SDT_COLD_ALL
              /* LDR rd, [rn + imm]! */
              arm_access_memory(load, + offset, imm, u32, yes, no_op);
              break;
+#endif
 
           case 0x5C:
+#ifndef GBA_SDT_COLD_ALL
              /* STRB rd, [rn + imm] */
              arm_access_memory(store, + offset, imm, u8, no, no_op);
              break;
+#endif
 
           case 0x5D:
+#ifndef GBA_SDT_COLD_ALL
              /* LDRB rd, [rn + imm] */
              arm_access_memory(load, + offset, imm, u8, no, no_op);
              break;
+#endif
 
           case 0x5E:
+#ifndef GBA_SDT_COLD_ALL
              /* STRB rd, [rn + imm]! */
              arm_access_memory(store, + offset, imm, u8, yes, no_op);
              break;
-
-          case 0x5F:
-             /* LDRBT rd, [rn + imm]! */
-             arm_access_memory(load, + offset, imm, u8, yes, no_op);
-             break;
-
-          case 0x60:
-             /* STR rd, [rn], -reg_op */
-             arm_access_memory(store, no_op, reg, u32, yes, - reg_offset);
-             break;
+#endif
 
           case 0x61:
+#ifndef GBA_SDT_COLD_ALL
              /* LDR rd, [rn], -reg_op */
              arm_access_memory(load, no_op, reg, u32, yes, - reg_offset);
              break;
-
-          case 0x62:
-             /* STRT rd, [rn], -reg_op */
-             arm_access_memory(store, no_op, reg, u32, yes, - reg_offset);
-             break;
-
-          case 0x63:
-             /* LDRT rd, [rn], -reg_op */
-             arm_access_memory(load, no_op, reg, u32, yes, - reg_offset);
-             break;
+#endif
 
           case 0x64:
+#ifndef GBA_SDT_COLD_ALL
              /* STRB rd, [rn], -reg_op */
              arm_access_memory(store, no_op, reg, u8, yes, - reg_offset);
              break;
-
-          case 0x65:
-             /* LDRB rd, [rn], -reg_op */
-             arm_access_memory(load, no_op, reg, u8, yes, - reg_offset);
-             break;
-
-          case 0x66:
-             /* STRBT rd, [rn], -reg_op */
-             arm_access_memory(store, no_op, reg, u8, yes, - reg_offset);
-             break;
-
-          case 0x67:
-             /* LDRBT rd, [rn], -reg_op */
-             arm_access_memory(load, no_op, reg, u8, yes, - reg_offset);
-             break;
+#endif
 
           case 0x68:
+#ifndef GBA_SDT_COLD_ALL
              /* STR rd, [rn], +reg_op */
              arm_access_memory(store, no_op, reg, u32, yes, + reg_offset);
              break;
-
-          case 0x69:
-             /* LDR rd, [rn], +reg_op */
-             arm_access_memory(load, no_op, reg, u32, yes, + reg_offset);
-             break;
-
-          case 0x6A:
-             /* STRT rd, [rn], +reg_op */
-             arm_access_memory(store, no_op, reg, u32, yes, + reg_offset);
-             break;
-
-          case 0x6B:
-             /* LDRT rd, [rn], +reg_op */
-             arm_access_memory(load, no_op, reg, u32, yes, + reg_offset);
-             break;
+#endif
 
           case 0x6C:
+#ifndef GBA_SDT_COLD_ALL
              /* STRB rd, [rn], +reg_op */
              arm_access_memory(store, no_op, reg, u8, yes, + reg_offset);
              break;
+#endif
 
           case 0x6D:
+#ifndef GBA_SDT_COLD_ALL
              /* LDRB rd, [rn], +reg_op */
              arm_access_memory(load, no_op, reg, u8, yes, + reg_offset);
              break;
-
-          case 0x6E:
-             /* STRBT rd, [rn], +reg_op */
-             arm_access_memory(store, no_op, reg, u8, yes, + reg_offset);
-             break;
-
-          case 0x6F:
-             /* LDRBT rd, [rn], +reg_op */
-             arm_access_memory(load, no_op, reg, u8, yes, + reg_offset);
-             break;
+#endif
 
           case 0x70:
+#ifndef GBA_SDT_COLD_ALL
              /* STR rd, [rn - reg_op] */
              arm_access_memory(store, - reg_offset, reg, u32, no, no_op);
              break;
+#endif
 
           case 0x71:
+#ifndef GBA_SDT_COLD_ALL
              /* LDR rd, [rn - reg_op] */
              arm_access_memory(load, - reg_offset, reg, u32, no, no_op);
              break;
+#endif
 
           case 0x72:
+#ifndef GBA_SDT_COLD_ALL
              /* STR rd, [rn - reg_op]! */
              arm_access_memory(store, - reg_offset, reg, u32, yes, no_op);
              break;
-
-          case 0x73:
-             /* LDR rd, [rn - reg_op]! */
-             arm_access_memory(load, - reg_offset, reg, u32, yes, no_op);
-             break;
-
-          case 0x74:
-             /* STRB rd, [rn - reg_op] */
-             arm_access_memory(store, - reg_offset, reg, u8, no, no_op);
-             break;
+#endif
 
           case 0x75:
+#ifndef GBA_SDT_COLD_ALL
              /* LDRB rd, [rn - reg_op] */
              arm_access_memory(load, - reg_offset, reg, u8, no, no_op);
              break;
-
-          case 0x76:
-             /* STRB rd, [rn - reg_op]! */
-             arm_access_memory(store, - reg_offset, reg, u8, yes, no_op);
-             break;
-
-          case 0x77:
-             /* LDRB rd, [rn - reg_op]! */
-             arm_access_memory(load, - reg_offset, reg, u8, yes, no_op);
-             break;
+#endif
 
           case 0x78:
+#ifndef GBA_SDT_COLD_ALL
              /* STR rd, [rn + reg_op] */
              arm_access_memory(store, + reg_offset, reg, u32, no, no_op);
              break;
+#endif
 
           case 0x79:
+#ifndef GBA_SDT_COLD_ALL
              /* LDR rd, [rn + reg_op] */
              arm_access_memory(load, + reg_offset, reg, u32, no, no_op);
              break;
-
-          case 0x7A:
-             /* STR rd, [rn + reg_op]! */
-             arm_access_memory(store, + reg_offset, reg, u32, yes, no_op);
-             break;
-
-          case 0x7B:
-             /* LDR rd, [rn + reg_op]! */
-             arm_access_memory(load, + reg_offset, reg, u32, yes, no_op);
-             break;
+#endif
 
           case 0x7C:
+#ifndef GBA_SDT_COLD_ALL
              /* STRB rd, [rn + reg_op] */
              arm_access_memory(store, + reg_offset, reg, u8, no, no_op);
              break;
+#endif
 
           case 0x7D:
+#ifndef GBA_SDT_COLD_ALL
              /* LDRB rd, [rn + reg_op] */
              arm_access_memory(load, + reg_offset, reg, u8, no, no_op);
              break;
+#endif
 
+          case 0x40:
+          case 0x41:
+          case 0x42:
+          case 0x43:
+          case 0x45:
+          case 0x46:
+          case 0x47:
+          case 0x4A:
+          case 0x4B:
+          case 0x4E:
+          case 0x4F:
+          case 0x52:
+          case 0x53:
+          case 0x56:
+          case 0x57:
+          case 0x5A:
+          case 0x5F:
+          case 0x60:
+          case 0x62:
+          case 0x63:
+          case 0x65:
+          case 0x66:
+          case 0x67:
+          case 0x69:
+          case 0x6A:
+          case 0x6B:
+          case 0x6E:
+          case 0x6F:
+          case 0x73:
+          case 0x74:
+          case 0x76:
+          case 0x77:
+          case 0x7A:
+          case 0x7B:
           case 0x7E:
-             /* STRB rd, [rn + reg_op]! */
-             arm_access_memory(store, + reg_offset, reg, u8, yes, no_op);
-             break;
-
           case 0x7F:
-             /* LDRBT rd, [rn + reg_op]! */
-             arm_access_memory(load, + reg_offset, reg, u8, yes, no_op);
+             /* the rare LDR/STR forms, out of line (arm_sdt_cold) */
+             ARM_SDT_COLD();
              break;
 
           /* STM instructions: STMDA, STMIA, STMDB, STMIB */
 
           case 0x80:   /* STMDA rn, rlist */
-            cpu_alert |= exec_arm_block_mem<AccStore, false, false, AddrPostDec>(
-              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining);
+            CPU_ALERT_OR(exec_arm_block_mem<AccStore, false, false, AddrPostDec>(
+              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining)); pc = reg[REG_PC];
             break;
           case 0x88:   /* STMIA rn, rlist */
-            cpu_alert |= exec_arm_block_mem<AccStore, false, false, AddrPostInc>(
-              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining);
+            CPU_ALERT_OR(exec_arm_block_mem<AccStore, false, false, AddrPostInc>(
+              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining)); pc = reg[REG_PC];
             break;
           case 0x90:   /* STMDB rn, rlist */
-            cpu_alert |= exec_arm_block_mem<AccStore, false, false, AddrPreDec>(
-              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining);
+            CPU_ALERT_OR(exec_arm_block_mem<AccStore, false, false, AddrPreDec>(
+              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining)); pc = reg[REG_PC];
             break;
           case 0x98:   /* STMIB rn, rlist */
-            cpu_alert |= exec_arm_block_mem<AccStore, false, false, AddrPreInc>(
-              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining);
+            CPU_ALERT_OR(exec_arm_block_mem<AccStore, false, false, AddrPreInc>(
+              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining)); pc = reg[REG_PC];
             break;
 
           case 0x82:   /* STMDA rn!, rlist */
-            cpu_alert |= exec_arm_block_mem<AccStore, true, false, AddrPostDec>(
-              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining);
+            CPU_ALERT_OR(exec_arm_block_mem<AccStore, true, false, AddrPostDec>(
+              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining)); pc = reg[REG_PC];
             break;
           case 0x8A:   /* STMIA rn!, rlist */
-            cpu_alert |= exec_arm_block_mem<AccStore, true, false, AddrPostInc>(
-              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining);
+            CPU_ALERT_OR(exec_arm_block_mem<AccStore, true, false, AddrPostInc>(
+              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining)); pc = reg[REG_PC];
             break;
           case 0x92:   /* STMDB rn!, rlist */
-            cpu_alert |= exec_arm_block_mem<AccStore, true, false, AddrPreDec>(
-              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining);
+            CPU_ALERT_OR(exec_arm_block_mem<AccStore, true, false, AddrPreDec>(
+              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining)); pc = reg[REG_PC];
             break;
           case 0x9A:   /* STMIB rn!, rlist */
-            cpu_alert |= exec_arm_block_mem<AccStore, true, false, AddrPreInc>(
-              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining);
+            CPU_ALERT_OR(exec_arm_block_mem<AccStore, true, false, AddrPreInc>(
+              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining)); pc = reg[REG_PC];
             break;
 
           case 0x84:   /* STMDA rn, rlist^ */
-            cpu_alert |= exec_arm_block_mem<AccStore, false, true, AddrPostDec>(
-              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining);
+            CPU_ALERT_OR(exec_arm_block_mem<AccStore, false, true, AddrPostDec>(
+              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining)); pc = reg[REG_PC];
             break;
           case 0x8C:   /* STMIA rn, rlist^ */
-            cpu_alert |= exec_arm_block_mem<AccStore, false, true, AddrPostInc>(
-              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining);
+            CPU_ALERT_OR(exec_arm_block_mem<AccStore, false, true, AddrPostInc>(
+              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining)); pc = reg[REG_PC];
             break;
           case 0x94:   /* STMDB rn, rlist^ */
-            cpu_alert |= exec_arm_block_mem<AccStore, false, true, AddrPreDec>(
-              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining);
+            CPU_ALERT_OR(exec_arm_block_mem<AccStore, false, true, AddrPreDec>(
+              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining)); pc = reg[REG_PC];
             break;
           case 0x9C:   /* STMIB rn, rlist^ */
-            cpu_alert |= exec_arm_block_mem<AccStore, false, true, AddrPreInc>(
-              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining);
+            CPU_ALERT_OR(exec_arm_block_mem<AccStore, false, true, AddrPreInc>(
+              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining)); pc = reg[REG_PC];
             break;
 
           case 0x86:   /* STMDA rn!, rlist^ */
-            cpu_alert |= exec_arm_block_mem<AccStore, true, true, AddrPostDec>(
-              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining);
+            CPU_ALERT_OR(exec_arm_block_mem<AccStore, true, true, AddrPostDec>(
+              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining)); pc = reg[REG_PC];
             break;
           case 0x8E:   /* STMIA rn!, rlist^ */
-            cpu_alert |= exec_arm_block_mem<AccStore, true, true, AddrPostInc>(
-              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining);
+            CPU_ALERT_OR(exec_arm_block_mem<AccStore, true, true, AddrPostInc>(
+              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining)); pc = reg[REG_PC];
             break;
           case 0x96:   /* STMDB rn!, rlist^ */
-            cpu_alert |= exec_arm_block_mem<AccStore, true, true, AddrPreDec>(
-              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining);
+            CPU_ALERT_OR(exec_arm_block_mem<AccStore, true, true, AddrPreDec>(
+              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining)); pc = reg[REG_PC];
             break;
           case 0x9E:   /* STMIB rn!, rlist^ */
-            cpu_alert |= exec_arm_block_mem<AccStore, true, true, AddrPreInc>(
-              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining);
+            CPU_ALERT_OR(exec_arm_block_mem<AccStore, true, true, AddrPreInc>(
+              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining)); pc = reg[REG_PC];
             break;
 
 
           /* LDM instructions: LDMDA, LDMIA, LDMDB, LDMIB */
 
           case 0x81:   /* LDMDA rn, rlist */
-            cpu_alert |= exec_arm_block_mem<AccLoad, false, false, AddrPostDec>(
-              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining);
+            CPU_ALERT_OR(exec_arm_block_mem<AccLoad, false, false, AddrPostDec>(
+              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining)); pc = reg[REG_PC];
             break;
           case 0x89:   /* LDMIA rn, rlist */
-            cpu_alert |= exec_arm_block_mem<AccLoad, false, false, AddrPostInc>(
-              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining);
+            CPU_ALERT_OR(exec_arm_block_mem<AccLoad, false, false, AddrPostInc>(
+              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining)); pc = reg[REG_PC];
             break;
           case 0x91:   /* LDMDB rn, rlist */
-            cpu_alert |= exec_arm_block_mem<AccLoad, false, false, AddrPreDec>(
-              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining);
+            CPU_ALERT_OR(exec_arm_block_mem<AccLoad, false, false, AddrPreDec>(
+              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining)); pc = reg[REG_PC];
             break;
           case 0x99:   /* LDMIB rn, rlist */
-            cpu_alert |= exec_arm_block_mem<AccLoad, false, false, AddrPreInc>(
-              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining);
+            CPU_ALERT_OR(exec_arm_block_mem<AccLoad, false, false, AddrPreInc>(
+              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining)); pc = reg[REG_PC];
             break;
 
           case 0x83:   /* LDMDA rn!, rlist */
-            cpu_alert |= exec_arm_block_mem<AccLoad, true, false, AddrPostDec>(
-              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining);
+            CPU_ALERT_OR(exec_arm_block_mem<AccLoad, true, false, AddrPostDec>(
+              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining)); pc = reg[REG_PC];
             break;
           case 0x8B:   /* LDMIA rn!, rlist */
-            cpu_alert |= exec_arm_block_mem<AccLoad, true, false, AddrPostInc>(
-              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining);
+            CPU_ALERT_OR(exec_arm_block_mem<AccLoad, true, false, AddrPostInc>(
+              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining)); pc = reg[REG_PC];
             break;
           case 0x93:   /* LDMDB rn!, rlist */
-            cpu_alert |= exec_arm_block_mem<AccLoad, true, false, AddrPreDec>(
-              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining);
+            CPU_ALERT_OR(exec_arm_block_mem<AccLoad, true, false, AddrPreDec>(
+              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining)); pc = reg[REG_PC];
             break;
           case 0x9B:   /* LDMIB rn!, rlist */
-            cpu_alert |= exec_arm_block_mem<AccLoad, true, false, AddrPreInc>(
-              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining);
+            CPU_ALERT_OR(exec_arm_block_mem<AccLoad, true, false, AddrPreInc>(
+              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining)); pc = reg[REG_PC];
             break;
 
           case 0x85:   /* LDMDA rn, rlist^ */
-            cpu_alert |= exec_arm_block_mem<AccLoad, false, true, AddrPostDec>(
-              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining);
+            CPU_ALERT_OR(exec_arm_block_mem<AccLoad, false, true, AddrPostDec>(
+              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining)); pc = reg[REG_PC];
             arm_spsr_restore_ldm_check();
             break;
           case 0x8D:   /* LDMIA rn, rlist^ */
-            cpu_alert |= exec_arm_block_mem<AccLoad, false, true, AddrPostInc>(
-              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining);
+            CPU_ALERT_OR(exec_arm_block_mem<AccLoad, false, true, AddrPostInc>(
+              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining)); pc = reg[REG_PC];
             arm_spsr_restore_ldm_check();
             break;
           case 0x95:   /* LDMDB rn, rlist^ */
-            cpu_alert |= exec_arm_block_mem<AccLoad, false, true, AddrPreDec>(
-              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining);
+            CPU_ALERT_OR(exec_arm_block_mem<AccLoad, false, true, AddrPreDec>(
+              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining)); pc = reg[REG_PC];
             arm_spsr_restore_ldm_check();
             break;
           case 0x9D:   /* LDMIB rn, rlist^ */
-            cpu_alert |= exec_arm_block_mem<AccLoad, false, true, AddrPreInc>(
-              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining);
+            CPU_ALERT_OR(exec_arm_block_mem<AccLoad, false, true, AddrPreInc>(
+              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining)); pc = reg[REG_PC];
             arm_spsr_restore_ldm_check();
             break;
 
           case 0x87:   /* LDMDA rn!, rlist^ */
-            cpu_alert |= exec_arm_block_mem<AccLoad, true, true, AddrPostDec>(
-              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining);
+            CPU_ALERT_OR(exec_arm_block_mem<AccLoad, true, true, AddrPostDec>(
+              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining)); pc = reg[REG_PC];
             arm_spsr_restore_ldm_check();
             break;
           case 0x8F:   /* LDMIA rn!, rlist^ */
-            cpu_alert |= exec_arm_block_mem<AccLoad, true, true, AddrPostInc>(
-              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining);
+            CPU_ALERT_OR(exec_arm_block_mem<AccLoad, true, true, AddrPostInc>(
+              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining)); pc = reg[REG_PC];
             arm_spsr_restore_ldm_check();
             break;
           case 0x97:   /* LDMDB rn!, rlist^ */
-            cpu_alert |= exec_arm_block_mem<AccLoad, true, true, AddrPreDec>(
-              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining);
+            CPU_ALERT_OR(exec_arm_block_mem<AccLoad, true, true, AddrPreDec>(
+              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining)); pc = reg[REG_PC];
             arm_spsr_restore_ldm_check();
             break;
           case 0x9F:   /* LDMIB rn!, rlist^ */
-            cpu_alert |= exec_arm_block_mem<AccLoad, true, true, AddrPreInc>(
-              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining);
+            CPU_ALERT_OR(exec_arm_block_mem<AccLoad, true, true, AddrPreInc>(
+              (opcode >> 16) & 0x0F, opcode & 0xFFFF, cycles_remaining)); pc = reg[REG_PC];
             arm_spsr_restore_ldm_check();
             break;
 
@@ -3175,8 +3831,8 @@ arm_loop:
              {
                 /* B offset */
                 arm_decode_branch();
-                reg[REG_PC] += offset + 8;
-                cycles_remaining -= ws_cyc_nseq[reg[REG_PC] >> 24][1];
+                arm_pc_offset(offset + 8);
+                cycles_remaining -= ws_cyc_nseq[pc >> 24][1];
                 break;
              }
 
@@ -3184,9 +3840,9 @@ arm_loop:
              {
                 /* BL offset */
                 arm_decode_branch();
-                reg[REG_LR] = reg[REG_PC] + 4;
-                reg[REG_PC] += offset + 8;
-                cycles_remaining -= ws_cyc_nseq[reg[REG_PC] >> 24][1];
+                reg[REG_LR] = pc + 4;
+                arm_pc_offset(offset + 8);
+                cycles_remaining -= ws_cyc_nseq[pc >> 24][1];
                 break;
              }
 
@@ -3203,6 +3859,7 @@ arm_loop:
               int bios_cost = 0;
               if (gba_bios_hle((opcode >> 16) & 0xFF, reg, &bios_cost)) {
                 reg[REG_PC] += 4;
+                pc = reg[REG_PC];
                 gba_bios_hle_charge(bios_cost);
                 break;
               }
@@ -3211,7 +3868,7 @@ arm_loop:
             reg[REG_BUS_VALUE] = 0xe3a02004;  // After SWI, we read bios[0xE4]
             REG_MODE(MODE_SUPERVISOR)[6] = reg[REG_PC] + 4;
             REG_SPSR(MODE_SUPERVISOR) = reg[REG_CPSR];
-            reg[REG_PC] = 0x00000008;
+            reg[REG_PC] = pc = 0x00000008;
             // Move to ARM mode, Supervisor mode and disable IRQs
             reg[REG_CPSR] = (reg[REG_CPSR] & ~0x3F) | 0x13 | 0x80;
             set_cpu_mode(MODE_SUPERVISOR);
@@ -3221,27 +3878,23 @@ arm_loop:
 skip_instruction:
 
        /* End of Execute ARM instruction */
-       cycles_remaining -= ws_cyc_seq[(reg[REG_PC] >> 24) & 0xF][1];
+       PC_CHECK();              /* pc is the new PC: every write of it kept it */
+       cycles_remaining -= ws_cyc_seq[(pc >> 24) & 0xF][1];
 
 #ifdef M4A_HLE_VERIFY
        if (m4a_in_block)
           m4a_blk_cycles += (unsigned int)(m4a_cyc_before - cycles_remaining);
 #endif
 
-#ifdef GBA_M4A_HLE
+#if defined(GBA_M4A_HLE) && !defined(M4A_HLE_VERIFY)
 m4a_resume:
-       /* The M4A HLE lands here, past the fetch charge above: it has already paid
-        * for every instruction it ran, including the last one's. */
+       /* The M4A HLE lands here, past the fetch charge above: it has already
+        * paid for every instruction it ran, including the last one's. */
 #endif
 
-       /* idle_loop_cond: ALWAYS is the classic semantic. WHEN_NE parks on a
-        * poll's closing branch and burns the slice only while the compare says
-        * it will loop — see cpu.h for the caller shape that demands this. The
-        * extra test costs nothing: it is only evaluated on a pc match. */
-       if (reg[REG_PC] == idle_loop_target_pc && cycles_remaining > 0 &&
-           (idle_loop_cond == IDLE_COND_ALWAYS || z_flag == 0))
-          cycles_remaining = 0;
-
+#ifdef GBA_ICOUNT
+       gba_icount++;   /* host and PROF builds only: instructions executed */
+#endif
 #ifdef IDLE_SKIP_TRACE
        /* Host-only forensics: what does the parked loop actually observe, and
         * does it ever get OUT? Exit = the `mov pc, lr` right after the loop. */
@@ -3272,12 +3925,21 @@ m4a_resume:
        }
 #endif
 
-       if (cpu_alert & (CPU_ALERT_HALT | CPU_ALERT_IRQ))
-         goto alert;
+       /* No alert test here: raising one biased the count (CPU_ALERT_OR),
+        * so this test ends the loop and the exit below takes it -- as in
+        * Thumb, and one load and branch less per ARM instruction. */
+       if (__builtin_expect(cycles_remaining > 0, 1))
+          goto arm_loop_pc;     /* the back edge: pc is already the new PC */
 
-    } while(cycles_remaining > 0);
+       if (cpu_alert & ALERT_STOP)
+          goto alert;
+    } while(0);
 
     collapse_flags();
+    if (idle_loop_cond == IDLE_COND_GENERIC)
+       /* the T bit, not 0: a game HLE (src/hle) may stop inside Thumb code
+        * and return here, through the ARM loop */
+       gba_idle_event(reg[REG_PC], (reg[REG_CPSR] >> 5) & 1);   /* an event: arm a poll loop (gba_idle.c) */
     update_ret = update_gba(cycles_remaining);
     if (completed_frame(update_ret))
        return;
@@ -3287,89 +3949,144 @@ m4a_resume:
     do
     {
 thumb_loop:
+       pc = reg[REG_PC];        /* an entry (the loop's own back edge skips this) */
+       idle_pc = idle_loop_target_pc;
+thumb_loop_pc:
 
 #ifdef M4A_COUNT_INSNS
        m4a_insns_interpreted++;
 #endif
-       collapse_flags();
-
-       /* Process cheats if we are about to execute the cheat hook */
-       if (reg[REG_PC] == cheat_master_hook)
-          process_cheats();
+       /* Lazy flags and the cheat hook: as at arm_loop. */
 
        /* Execute THUMB instruction */
 
        using_instruction(thumb);
        check_pc_region();
-       reg[REG_PC] &= ~0x01;
-       opcode = readaddress16(pc_address_block, (reg[REG_PC] & 0x7FFF));
+       if (__builtin_expect(pc & 0x01, 0)) {   /* stored only when odd */
+          pc &= ~0x01;
+          reg[REG_PC] = pc;
+       }
+       opcode = readaddress16(pc_address_block, (pc & 0x7FFF));
+#ifdef GBA_PCHIST
+       if (gba_pchist_on > 0)
+          gba_pchist_hit(pc, 1);
+#endif
 
        #ifdef TRACE_INSTRUCTIONS
        interp_trace_instruction(reg[REG_PC], 0);
        #endif
 
+       /* Threaded Thumb dispatch: every handler ends with THUMB_NEXT(), its
+        * own copy of the post-instruction work, fetch and jump through
+        * thumb_tbl (opcode >> 8 -> the case's label) -- no shared loop, no
+        * range check, one indirect jump per instruction instead of two
+        * branches and a table jump. A value no case matches goes to
+        * thumb_post, as gpSP's switch fell through to it. The switch below
+        * is entered only through the table. */
+#ifndef HOST_BUILD
+       /* in ITCM (ld/gba_core.ld .gba_itcm_rodata): RAM_EMU has no room */
+       __attribute__((section(".gba_itcm_rodata")))
+#endif
+       static const void *const thumb_tbl[256] = {
+        &&thl_0, &&thl_0, &&thl_0, &&thl_0, &&thl_0, &&thl_0, &&thl_0, &&thl_0,
+        &&thl_1, &&thl_1, &&thl_1, &&thl_1, &&thl_1, &&thl_1, &&thl_1, &&thl_1,
+        &&thl_2, &&thl_2, &&thl_2, &&thl_2, &&thl_2, &&thl_2, &&thl_2, &&thl_2,
+        &&thl_3, &&thl_4, &&thl_5, &&thl_6, &&thl_7, &&thl_8, &&thl_9, &&thl_10,
+        &&thl_11, &&thl_11, &&thl_11, &&thl_11, &&thl_11, &&thl_11, &&thl_11, &&thl_11,
+        &&thl_12, &&thl_12, &&thl_12, &&thl_12, &&thl_12, &&thl_12, &&thl_12, &&thl_12,
+        &&thl_13, &&thl_13, &&thl_13, &&thl_13, &&thl_13, &&thl_13, &&thl_13, &&thl_13,
+        &&thl_14, &&thl_14, &&thl_14, &&thl_14, &&thl_14, &&thl_14, &&thl_14, &&thl_14,
+        &&thl_15, &&thl_16, &&thl_17, &&thl_18, &&thl_19, &&thl_20, &&thl_21, &&thl_22,
+        &&thl_23, &&thl_23, &&thl_23, &&thl_23, &&thl_23, &&thl_23, &&thl_23, &&thl_23,
+        &&thl_24, &&thl_25, &&thl_26, &&thl_27, &&thl_28, &&thl_29, &&thl_30, &&thl_31,
+        &&thl_32, &&thl_33, &&thl_34, &&thl_35, &&thl_36, &&thl_37, &&thl_38, &&thl_39,
+        &&thl_40, &&thl_40, &&thl_40, &&thl_40, &&thl_40, &&thl_40, &&thl_40, &&thl_40,
+        &&thl_41, &&thl_41, &&thl_41, &&thl_41, &&thl_41, &&thl_41, &&thl_41, &&thl_41,
+        &&thl_42, &&thl_42, &&thl_42, &&thl_42, &&thl_42, &&thl_42, &&thl_42, &&thl_42,
+        &&thl_43, &&thl_43, &&thl_43, &&thl_43, &&thl_43, &&thl_43, &&thl_43, &&thl_43,
+        &&thl_44, &&thl_44, &&thl_44, &&thl_44, &&thl_44, &&thl_44, &&thl_44, &&thl_44,
+        &&thl_45, &&thl_45, &&thl_45, &&thl_45, &&thl_45, &&thl_45, &&thl_45, &&thl_45,
+        &&thl_46, &&thl_46, &&thl_46, &&thl_46, &&thl_46, &&thl_46, &&thl_46, &&thl_46,
+        &&thl_47, &&thl_47, &&thl_47, &&thl_47, &&thl_47, &&thl_47, &&thl_47, &&thl_47,
+        &&thl_48, &&thl_48, &&thl_48, &&thl_48, &&thl_48, &&thl_48, &&thl_48, &&thl_48,
+        &&thl_49, &&thl_49, &&thl_49, &&thl_49, &&thl_49, &&thl_49, &&thl_49, &&thl_49,
+        &&thl_50, &&thl_51, &&thl_52, &&thl_53, &&thl_54, &&thl_55, &&thumb_post, &&thumb_post,
+        &&thumb_post, &&thumb_post, &&thumb_post, &&thumb_post, &&thl_56, &&thl_57, &&thumb_post, &&thumb_post,
+        &&thl_58, &&thl_58, &&thl_58, &&thl_58, &&thl_58, &&thl_58, &&thl_58, &&thl_58,
+        &&thl_59, &&thl_59, &&thl_59, &&thl_59, &&thl_59, &&thl_59, &&thl_59, &&thl_59,
+        &&thl_60, &&thl_61, &&thl_62, &&thl_63, &&thl_64, &&thl_65, &&thl_66, &&thl_67,
+        &&thl_68, &&thl_69, &&thl_70, &&thl_71, &&thl_72, &&thl_73, &&thumb_post, &&thl_74,
+        &&thl_75, &&thl_75, &&thl_75, &&thl_75, &&thl_75, &&thl_75, &&thl_75, &&thl_75,
+        &&thumb_post, &&thumb_post, &&thumb_post, &&thumb_post, &&thumb_post, &&thumb_post, &&thumb_post, &&thumb_post,
+        &&thl_76, &&thl_76, &&thl_76, &&thl_76, &&thl_76, &&thl_76, &&thl_76, &&thl_76,
+        &&thl_77, &&thl_77, &&thl_77, &&thl_77, &&thl_77, &&thl_77, &&thl_77, &&thl_77,
+       };
+#ifdef GBA_THUMB_OPHIST
+       thumb_ophist[(opcode >> 8) & 0xFF]++;   /* host: Thumb instructions per opcode group */
+#endif
+       goto *thumb_tbl[(opcode >> 8) & 0xFF];
        switch((opcode >> 8) & 0xFF)
        {
-          case 0x00 ... 0x07:
+          case 0x00 ... 0x07: thl_0:
              /* LSL rd, rs, offset */
              thumb_shift(shift, lsl, imm);
-             break;
+             THUMB_NEXT();
 
-          case 0x08 ... 0x0F:
+          case 0x08 ... 0x0F: thl_1:
              /* LSR rd, rs, offset */
              thumb_shift(shift, lsr, imm);
-             break;
+             THUMB_NEXT();
 
-          case 0x10 ... 0x17:
+          case 0x10 ... 0x17: thl_2:
              /* ASR rd, rs, offset */
              thumb_shift(shift, asr, imm);
-             break;
+             THUMB_NEXT();
 
-          case 0x18:
-          case 0x19:
+          case 0x18: thl_3:
+          case 0x19: thl_4:
              /* ADD rd, rs, rn */
              thumb_add(add_sub, rd, reg[rs], reg[rn], 0);
-             break;
+             THUMB_NEXT();
 
-          case 0x1A:
-          case 0x1B:
+          case 0x1A: thl_5:
+          case 0x1B: thl_6:
              /* SUB rd, rs, rn */
              thumb_sub(add_sub, rd, reg[rs], reg[rn], 1);
-             break;
+             THUMB_NEXT();
 
-          case 0x1C:
-          case 0x1D:
+          case 0x1C: thl_7:
+          case 0x1D: thl_8:
              /* ADD rd, rs, imm */
              thumb_add(add_sub_imm, rd, reg[rs], imm, 0);
-             break;
+             THUMB_NEXT();
 
-          case 0x1E:
-          case 0x1F:
+          case 0x1E: thl_9:
+          case 0x1F: thl_10:
              /* SUB rd, rs, imm */
              thumb_sub(add_sub_imm, rd, reg[rs], imm, 1);
-             break;
+             THUMB_NEXT();
 
-          case 0x20 ... 0x27:
+          case 0x20 ... 0x27: thl_11:
              /* MOV r0..7, imm */
              thumb_logic(imm, ((opcode >> 8) & 7), imm);
-             break;
+             THUMB_NEXT();
 
-          case 0x28 ... 0x2F:
+          case 0x28 ... 0x2F: thl_12:
              /* CMP r0..7, imm */
              thumb_test_sub(imm, reg[(opcode >> 8) & 7], imm);
-             break;
+             THUMB_NEXT();
 
-          case 0x30 ... 0x37:
+          case 0x30 ... 0x37: thl_13:
              /* ADD r0..7, imm */
              thumb_add(imm, ((opcode >> 8) & 7), reg[(opcode >> 8) & 7], imm, 0);
-             break;
+             THUMB_NEXT();
 
-          case 0x38 ... 0x3F:
+          case 0x38 ... 0x3F: thl_14:
              /* SUB r0..7, imm */
              thumb_sub(imm, ((opcode >> 8) & 7), reg[(opcode >> 8) & 7], imm, 1);
-             break;
+             THUMB_NEXT();
 
-          case 0x40:
+          case 0x40: thl_15:
              switch((opcode >> 6) & 0x03)
              {
                 case 0x00:
@@ -3392,9 +4109,9 @@ thumb_loop:
                    thumb_shift(alu_op, lsr, reg);
                    break;
              }
-             break;
+             THUMB_NEXT();
 
-          case 0x41:
+          case 0x41: thl_16:
              switch((opcode >> 6) & 0x03)
              {
                 case 0x00:
@@ -3417,9 +4134,9 @@ thumb_loop:
                    thumb_shift(alu_op, ror, reg);
                    break;
              }
-             break;
+             THUMB_NEXT();
 
-          case 0x42:
+          case 0x42: thl_17:
              switch((opcode >> 6) & 0x03)
              {
                 case 0x00:
@@ -3442,9 +4159,9 @@ thumb_loop:
                    thumb_test_add(alu_op, reg[rd], reg[rs]);
                    break;
              }
-             break;
+             THUMB_NEXT();
 
-          case 0x43:
+          case 0x43: thl_18:
              switch((opcode >> 6) & 0x03)
              {
                 case 0x00:
@@ -3467,14 +4184,14 @@ thumb_loop:
                    thumb_logic(alu_op, rd, ~reg[rs]);
                    break;
              }
-             break;
+             THUMB_NEXT();
 
-          case 0x44:
+          case 0x44: thl_19:
              /* ADD rd, rs */
              thumb_hireg_op(reg[rd] + reg[rs]);
-             break;
+             THUMB_NEXT_JUMP();
 
-          case 0x45:
+          case 0x45: thl_20:
              /* CMP rd, rs */
              {
                 thumb_pc_offset(4);
@@ -3485,14 +4202,14 @@ thumb_loop:
                 thumb_pc_offset(-2);
                 calculate_flags_sub(dest, _sa, _sb, 1);
              }
-             break;
+             THUMB_NEXT();
 
-          case 0x46:
+          case 0x46: thl_21:
              /* MOV rd, rs */
              thumb_hireg_op(reg[rs]);
-             break;
+             THUMB_NEXT_JUMP();
 
-          case 0x47:
+          case 0x47: thl_22:
              /* BX rs */
              {
                 thumb_decode_hireg_op();
@@ -3501,126 +4218,128 @@ thumb_loop:
                 src = reg[rs];
                 if(src & 0x01)
                 {
-                   reg[REG_PC] = src - 1;
+                   reg[REG_PC] = pc = src - 1;
                 }
                 else
                 {
-                   /* Switch to ARM mode */
+                   /* Switch to ARM mode: an entry, the special PCs are
+                    * tested (the sound library calls its mixer this way) */
                    reg[REG_PC] = src;
                    reg[REG_CPSR] &= ~0x20;
                    collapse_flags();
+                   next_pc = 0xFFFFFFFFu;
                    goto arm_loop;
                 }
              }
-             break;
+             THUMB_NEXT_JUMP();
 
-          case 0x48 ... 0x4F:
+          case 0x48 ... 0x4F: thl_23:
              /* LDR r0..7, [pc + imm] */
-             thumb_access_memory(load, imm, ((reg[REG_PC] - 2) & ~2) + (imm * 4) + 4, reg[(opcode >> 8) & 7], u32);
-             break;
+             thumb_access_memory(load, imm, ((pc - 2) & ~2) + (imm * 4) + 4, reg[(opcode >> 8) & 7], u32);
+             THUMB_NEXT();
 
-          case 0x50:
-          case 0x51:
+          case 0x50: thl_24:
+          case 0x51: thl_25:
              /* STR rd, [rb + ro] */
              thumb_access_memory(store, mem_reg, reg[rb] + reg[ro], reg[rd], u32);
-             break;
+             THUMB_NEXT();
 
-          case 0x52:
-          case 0x53:
+          case 0x52: thl_26:
+          case 0x53: thl_27:
              /* STRH rd, [rb + ro] */
              thumb_access_memory(store, mem_reg, reg[rb] + reg[ro], reg[rd], u16);
-             break;
+             THUMB_NEXT();
 
-          case 0x54:
-          case 0x55:
+          case 0x54: thl_28:
+          case 0x55: thl_29:
              /* STRB rd, [rb + ro] */
              thumb_access_memory(store, mem_reg, reg[rb] + reg[ro], reg[rd], u8);
-             break;
+             THUMB_NEXT();
 
-          case 0x56:
-          case 0x57:
+          case 0x56: thl_30:
+          case 0x57: thl_31:
              /* LDSB rd, [rb + ro] */
              thumb_access_memory(load, mem_reg, reg[rb] + reg[ro], reg[rd], s8);
-             break;
+             THUMB_NEXT();
 
-          case 0x58:
-          case 0x59:
+          case 0x58: thl_32:
+          case 0x59: thl_33:
              /* LDR rd, [rb + ro] */
              thumb_access_memory(load, mem_reg, reg[rb] + reg[ro], reg[rd], u32);
-             break;
+             THUMB_NEXT();
 
-          case 0x5A:
-          case 0x5B:
+          case 0x5A: thl_34:
+          case 0x5B: thl_35:
              /* LDRH rd, [rb + ro] */
              thumb_access_memory(load, mem_reg, reg[rb] + reg[ro], reg[rd], u16);
-             break;
+             THUMB_NEXT();
 
-          case 0x5C:
-          case 0x5D:
+          case 0x5C: thl_36:
+          case 0x5D: thl_37:
              /* LDRB rd, [rb + ro] */
              thumb_access_memory(load, mem_reg, reg[rb] + reg[ro], reg[rd], u8);
-             break;
+             THUMB_NEXT();
 
-          case 0x5E:
-          case 0x5F:
+          case 0x5E: thl_38:
+          case 0x5F: thl_39:
              /* LDSH rd, [rb + ro] */
              thumb_access_memory(load, mem_reg, reg[rb] + reg[ro], reg[rd], s16);
-             break;
+             THUMB_NEXT();
 
-          case 0x60 ... 0x67:
+          case 0x60 ... 0x67: thl_40:
              /* STR rd, [rb + imm] */
              thumb_access_memory(store, mem_imm, reg[rb] + (imm * 4), reg[rd], u32);
-             break;
+             THUMB_NEXT();
 
-          case 0x68 ... 0x6F:
+          case 0x68 ... 0x6F: thl_41:
              /* LDR rd, [rb + imm] */
              thumb_access_memory(load, mem_imm, reg[rb] + (imm * 4), reg[rd], u32);
-             break;
+             THUMB_NEXT();
 
-          case 0x70 ... 0x77:
+          case 0x70 ... 0x77: thl_42:
              /* STRB rd, [rb + imm] */
              thumb_access_memory(store, mem_imm, reg[rb] + imm, reg[rd], u8);
-             break;
+             THUMB_NEXT();
 
-          case 0x78 ... 0x7F:
+          case 0x78 ... 0x7F: thl_43:
              /* LDRB rd, [rb + imm] */
              thumb_access_memory(load, mem_imm, reg[rb] + imm, reg[rd], u8);
-             break;
+             THUMB_NEXT();
 
-          case 0x80 ... 0x87:
+          case 0x80 ... 0x87: thl_44:
              /* STRH rd, [rb + imm] */
              thumb_access_memory(store, mem_imm, reg[rb] + (imm * 2), reg[rd], u16);
-             break;
+             THUMB_NEXT();
 
-          case 0x88 ... 0x8F:
+          case 0x88 ... 0x8F: thl_45:
              /* LDRH rd, [rb + imm] */
              thumb_access_memory(load, mem_imm, reg[rb] + (imm * 2), reg[rd], u16);
-             break;
+             THUMB_NEXT();
 
-          case 0x90 ... 0x97:
+          case 0x90 ... 0x97: thl_46:
              /* STR r0..7, [sp + imm] */
              thumb_access_memory(store, imm, reg[REG_SP] + (imm * 4), reg[(opcode >> 8) & 7], u32);
-             break;
+             THUMB_NEXT();
 
-          case 0x98 ... 0x9F:
+          case 0x98 ... 0x9F: thl_47:
              /* LDR r0..7, [sp + imm] */
              thumb_access_memory(load, imm, reg[REG_SP] + (imm * 4), reg[(opcode >> 8) & 7], u32);
-             break;
+             THUMB_NEXT();
 
-          case 0xA0 ... 0xA7:
+          case 0xA0 ... 0xA7: thl_48:
              /* ADD r0..7, pc, +imm */
-             thumb_add_noflags(imm, ((opcode >> 8) & 7), (reg[REG_PC] & ~2) + 4, (imm * 4));
-             break;
+             thumb_add_noflags(imm, ((opcode >> 8) & 7), (pc & ~2) + 4, (imm * 4));
+             THUMB_NEXT();
 
-          case 0xA8 ... 0xAF:
+          case 0xA8 ... 0xAF: thl_49:
              /* ADD r0..7, sp, +imm */
              thumb_add_noflags(imm, ((opcode >> 8) & 7), reg[REG_SP], (imm * 4));
-             break;
+             THUMB_NEXT();
 
-          case 0xB0:
-          case 0xB1:
-          case 0xB2:
-          case 0xB3:
+          case 0xB0: thl_50:
+          case 0xB1: thl_51:
+          case 0xB2: thl_52:
+          case 0xB3: thl_53:
              if((opcode >> 7) & 0x01)
              {
                 /* ADD sp, -imm */
@@ -3631,90 +4350,91 @@ thumb_loop:
                 /* ADD sp, +imm */
                 thumb_add_noflags(add_sp, 13, reg[REG_SP], (imm * 4));
              }
-             break;
+             THUMB_NEXT();
 
-          case 0xB4:  /* PUSH rlist */
-             cpu_alert |= exec_thumb_block_mem<AccStore, AddrPreDec>(
-               REG_SP, opcode & 0xFF, cycles_remaining);
-             break;
+          case 0xB4: thl_54:  /* PUSH rlist */
+             CPU_ALERT_OR(exec_thumb_block_mem<AccStore, AddrPreDec>(
+               REG_SP, opcode & 0xFF, cycles_remaining)); pc = reg[REG_PC];
+             THUMB_NEXT();
 
-          case 0xB5:  /* PUSH rlist, lr */
-             cpu_alert |= exec_thumb_block_mem<AccStore, AddrPreDec>(
-               REG_SP, (opcode & 0xFF) | (1 << REG_LR), cycles_remaining);
-             break;
+          case 0xB5: thl_55:  /* PUSH rlist, lr */
+             CPU_ALERT_OR(exec_thumb_block_mem<AccStore, AddrPreDec>(
+               REG_SP, (opcode & 0xFF) | (1 << REG_LR), cycles_remaining)); pc = reg[REG_PC];
+             THUMB_NEXT();
 
-          case 0xBC:  /* POP rlist */
-             cpu_alert |= exec_thumb_block_mem<AccLoad, AddrPostInc>(
-               REG_SP, opcode & 0xFF, cycles_remaining);
-             break;
+          case 0xBC: thl_56:  /* POP rlist */
+             CPU_ALERT_OR(exec_thumb_block_mem<AccLoad, AddrPostInc>(
+               REG_SP, opcode & 0xFF, cycles_remaining)); pc = reg[REG_PC];
+             THUMB_NEXT();
 
-          case 0xBD:  /* POP rlist, pc */
-             cpu_alert |= exec_thumb_block_mem<AccLoad, AddrPostInc>(
-               REG_SP, (opcode & 0xFF) | (1 << REG_PC), cycles_remaining);
-             break;
+          case 0xBD: thl_57:  /* POP rlist, pc */
+             CPU_ALERT_OR(exec_thumb_block_mem<AccLoad, AddrPostInc>(
+               REG_SP, (opcode & 0xFF) | (1 << REG_PC), cycles_remaining)); pc = reg[REG_PC];
+             THUMB_NEXT_JUMP();
 
-          case 0xC0 ... 0xC7:    /* STMIA r0..7!, rlist */
-             cpu_alert |= exec_thumb_block_mem<AccStore, AddrPostInc>(
-               (opcode >> 8) & 7, (opcode & 0xFF), cycles_remaining);
-             break;
+          case 0xC0 ... 0xC7: thl_58:    /* STMIA r0..7!, rlist */
+             CPU_ALERT_OR(exec_thumb_block_mem<AccStore, AddrPostInc>(
+               (opcode >> 8) & 7, (opcode & 0xFF), cycles_remaining)); pc = reg[REG_PC];
+             THUMB_NEXT();
 
-          case 0xC8 ... 0xCF:    /* LDMIA r0..7!, rlist */
-             cpu_alert |= exec_thumb_block_mem<AccLoad, AddrPostInc>(
-               (opcode >> 8) & 7, (opcode & 0xFF), cycles_remaining);
-             break;
+          case 0xC8 ... 0xCF: thl_59:    /* LDMIA r0..7!, rlist */
+             CPU_ALERT_OR(exec_thumb_block_mem<AccLoad, AddrPostInc>(
+               (opcode >> 8) & 7, (opcode & 0xFF), cycles_remaining)); pc = reg[REG_PC];
+             THUMB_NEXT();
 
-          case 0xD0:   /* BEQ label */
+          case 0xD0: thl_60:   /* BEQ label */
              thumb_conditional_branch(z_flag == 1);
-             break;
-          case 0xD1:   /* BNE label */
+             THUMB_NEXT_JUMP();
+          case 0xD1: thl_61:   /* BNE label */
              thumb_conditional_branch(z_flag == 0);
-             break;
-          case 0xD2:   /* BCS label */
+             THUMB_NEXT_JUMP();
+          case 0xD2: thl_62:   /* BCS label */
              thumb_conditional_branch(c_flag == 1);
-             break;
-          case 0xD3:   /* BCC label */
+             THUMB_NEXT_JUMP();
+          case 0xD3: thl_63:   /* BCC label */
              thumb_conditional_branch(c_flag == 0);
-             break;
-          case 0xD4:   /* BMI label */
+             THUMB_NEXT_JUMP();
+          case 0xD4: thl_64:   /* BMI label */
              thumb_conditional_branch(n_flag == 1);
-             break;
-          case 0xD5:   /* BPL label */
+             THUMB_NEXT_JUMP();
+          case 0xD5: thl_65:   /* BPL label */
              thumb_conditional_branch(n_flag == 0);
-             break;
-          case 0xD6:   /* BVS label */
+             THUMB_NEXT_JUMP();
+          case 0xD6: thl_66:   /* BVS label */
              thumb_conditional_branch(v_flag == 1);
-             break;
-          case 0xD7:   /* BVC label */
+             THUMB_NEXT_JUMP();
+          case 0xD7: thl_67:   /* BVC label */
              thumb_conditional_branch(v_flag == 0);
-             break;
-          case 0xD8:   /* BHI label */
+             THUMB_NEXT_JUMP();
+          case 0xD8: thl_68:   /* BHI label */
              thumb_conditional_branch(c_flag & (z_flag ^ 1));
-             break;
-          case 0xD9:   /* BLS label */
+             THUMB_NEXT_JUMP();
+          case 0xD9: thl_69:   /* BLS label */
              thumb_conditional_branch((c_flag == 0) | z_flag);
-             break;
-          case 0xDA:   /* BGE label */
+             THUMB_NEXT_JUMP();
+          case 0xDA: thl_70:   /* BGE label */
              thumb_conditional_branch(n_flag == v_flag);
-             break;
-          case 0xDB:   /* BLT label */
+             THUMB_NEXT_JUMP();
+          case 0xDB: thl_71:   /* BLT label */
              thumb_conditional_branch(n_flag != v_flag);
-             break;
-          case 0xDC:   /* BGT label */
+             THUMB_NEXT_JUMP();
+          case 0xDC: thl_72:   /* BGT label */
              thumb_conditional_branch((z_flag == 0) & (n_flag == v_flag));
-             break;
-          case 0xDD:   /* BLE label */
+             THUMB_NEXT_JUMP();
+          case 0xDD: thl_73:   /* BLE label */
              thumb_conditional_branch(z_flag | (n_flag != v_flag));
-             break;
+             THUMB_NEXT_JUMP();
 
-          case 0xDF:
+          case 0xDF: thl_74:
              collapse_flags();
 #ifdef GBA_BIOS_HLE
              {
                int bios_cost = 0;
                if (gba_bios_hle(opcode & 0xFF, reg, &bios_cost)) {
                  reg[REG_PC] += 2;
+                 pc = reg[REG_PC];
                  gba_bios_hle_charge(bios_cost);
-                 break;
+                 THUMB_NEXT();
                }
              }
 #endif
@@ -3726,54 +4446,83 @@ thumb_loop:
              set_cpu_mode(MODE_SUPERVISOR);
              reg[REG_BUS_VALUE] = 0xe3a02004;  // After SWI, we read bios[0xE4]
              goto arm_loop;
-             break;
+             THUMB_NEXT();
 
-          case 0xE0 ... 0xE7:
+          case 0xE0 ... 0xE7: thl_75:
              {
                 /* B label */
                 thumb_decode_branch();
                 s32 br_offset = ((s32)(offset << 21) >> 20) + 4;
-                reg[REG_PC] += br_offset;
-                cycles_remaining -= ws_cyc_nseq[reg[REG_PC] >> 24][0];
-                break;
+                thumb_pc_offset(br_offset);
+                cycles_remaining -= ws_cyc_nseq[pc >> 24][0];
+                THUMB_NEXT_JUMP();
              }
 
-          case 0xF0 ... 0xF7:
+          case 0xF0 ... 0xF7: thl_76:
              {
                 /* (low word) BL label */
                 thumb_decode_branch();
-                reg[REG_LR] = reg[REG_PC] + 4 + ((s32)(offset << 21) >> 9);
+                reg[REG_LR] = pc + 4 + ((s32)(offset << 21) >> 9);
                 thumb_pc_offset(2);
-                break;
+                THUMB_NEXT();
              }
 
-          case 0xF8 ... 0xFF:
+          case 0xF8 ... 0xFF: thl_77:
              {
                 /* (high word) BL label */
                 thumb_decode_branch();
-                u32 newlr = (reg[REG_PC] + 2) | 0x01;
+                u32 newlr = (pc + 2) | 0x01;
                 u32 newpc = reg[REG_LR] + (offset * 2);
                 reg[REG_LR] = newlr;
-                reg[REG_PC] = newpc;
+                reg[REG_PC] = pc = newpc;
                 cycles_remaining -= ws_cyc_nseq[newpc >> 24][0];
-                break;
+                THUMB_NEXT_JUMP();
              }
        }
 
-       /* End of Execute THUMB instruction */
-       cycles_remaining -= ws_cyc_seq[(reg[REG_PC] >> 24) & 0xF][0];
+       /* End of Execute THUMB instruction: the shared copy of THUMB_NEXT,
+        * for the handlers that leave the switch with a plain break (inside
+        * nested blocks) and for opcodes no case matches. */
+thumb_post:
+       PC_CHECK();
+       cycles_remaining -= ws_cyc_seq[(pc >> 24) & 0xF][0];
+#ifdef GBA_ICOUNT
+       gba_icount++;
+#endif
+       if (__builtin_expect(pc == idle_pc, 0))
+          goto thumb_idle;
+thumb_after_idle:
+       if (cycles_remaining > 0)
+          goto thumb_loop_pc;   /* the back edge: pc is already the new PC */
+       goto thumb_out;
 
-       /* Same conditional-skip semantic as the ARM side above. */
-       if (reg[REG_PC] == idle_loop_target_pc && cycles_remaining > 0 &&
-           (idle_loop_cond == IDLE_COND_ALWAYS || z_flag == 0))
-          cycles_remaining = 0;
+thumb_idle:
+       /* Same conditional-skip semantic as the ARM side (after every
+        * instruction: one compare, and no M4A hook in Thumb). An alert
+        * raised by this instruction has biased the count (CPU_ALERT_OR): the
+        * skip sees the real one. */
+       {
+          const s32 bias = (cpu_alert & ALERT_STOP) ? ALERT_BIAS : 0;
+          if (idle_loop_cond == IDLE_COND_GENERIC) {
+             cycles_remaining = gba_idle_head(cycles_remaining + bias, n_flag, z_flag, c_flag, v_flag) - bias;
+             idle_pc = idle_loop_target_pc;
+          }
+          else if (idle_loop_cond == IDLE_COND_CHEAT)
+             process_cheats();     /* about to execute the cheat hook */
+          else if (cycles_remaining + bias > 0 &&
+                   (idle_loop_cond == IDLE_COND_ALWAYS || z_flag == 0))
+             cycles_remaining = -bias;
+       }
+       goto thumb_after_idle;
 
-       if (cpu_alert & (CPU_ALERT_HALT | CPU_ALERT_IRQ))
+thumb_out:
+       if (cpu_alert & ALERT_STOP)
           goto alert;
-
-    } while(cycles_remaining > 0);
+    } while(0);
 
     collapse_flags();
+    if (idle_loop_cond == IDLE_COND_GENERIC)
+       gba_idle_event(reg[REG_PC], 1);
     update_ret = update_gba(cycles_remaining);
     if (completed_frame(update_ret))
        return;
@@ -3782,11 +4531,13 @@ thumb_loop:
 
     alert:
       /* CPU stopped or switch to IRQ handler */
+      if (cpu_alert & ALERT_STOP)
+        cycles_remaining += ALERT_BIAS;     /* see CPU_ALERT_OR */
       collapse_flags();
   }
 }
 
-void init_cpu(void)
+GBA_CPU_COLD void init_cpu(void)
 {
   // Initialize CPU registers
   memset(reg, 0, REG_USERDEF * sizeof(u32));
@@ -3826,7 +4577,7 @@ void init_cpu(void)
   REG_MODE(MODE_SUPERVISOR)[5] = 0x03007FE0;
 }
 
-bool cpu_check_savestate(const u8 *src)
+GBA_CPU_COLD bool cpu_check_savestate(const u8 *src)
 {
   const u8 *cpudoc = bson_find_key(src, "cpu");
   if (!cpudoc)
@@ -3839,7 +4590,7 @@ bool cpu_check_savestate(const u8 *src)
 }
 
 
-bool cpu_read_savestate(const u8 *src)
+GBA_CPU_COLD bool cpu_read_savestate(const u8 *src)
 {
   const u8 *cpudoc = bson_find_key(src, "cpu");
   return bson_read_int32(cpudoc, "bus-value", &reg[REG_BUS_VALUE]) &&
@@ -3848,7 +4599,7 @@ bool cpu_read_savestate(const u8 *src)
          bson_read_int32_array(cpudoc, "regmod", (u32*)reg_mode, 7*7);
 }
 
-unsigned cpu_write_savestate(u8 *dst)
+GBA_CPU_COLD unsigned cpu_write_savestate(u8 *dst)
 {
   u8 *wbptr, *startp = dst;
   bson_start_document(dst, "cpu", wbptr);

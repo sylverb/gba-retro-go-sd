@@ -3,6 +3,7 @@
  * Enough for src/main.c's frame loop: LCD, pad, audio, pacing, text.
  */
 
+#include <valgrind/callgrind.h>   /* GBA_CALLGRIND_FROM: no-ops outside valgrind */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -279,8 +280,40 @@ void *lcd_get_inactive_buffer(void)
     return active_framebuffer ? framebuffer1 : framebuffer2;
 }
 
+/* GBA_SHOT=<n>:<file.ppm>: the picture presented at the n-th swap, as the
+ * LCD shows it (320x240). GBA_SCALING=off|fit|full, GBA_FILTER=hard|soft:
+ * the display settings (host defaults otherwise). */
+static void host_shot(void)
+{
+    static long at = -2;
+    static char path[256];
+    static long n;
+    if (at == -2) {
+        const char *e = getenv("GBA_SHOT");
+        at = -1;
+        if (e && sscanf(e, "%ld:%255s", &at, path) != 2)
+            at = -1;
+    }
+    if (at < 0 || n++ != at)
+        return;
+    FILE *f = fopen(path, "wb");
+    if (!f)
+        return;
+    const uint16_t *p = (const uint16_t *)lcd_get_active_buffer();
+    fprintf(f, "P6\n%d %d\n255\n", GW_LCD_WIDTH, GW_LCD_HEIGHT);
+    for (int i = 0; i < GW_LCD_WIDTH * GW_LCD_HEIGHT; i++) {
+        uint16_t c = p[i];
+        unsigned char rgb[3] = { (unsigned char)((c >> 11) << 3), (unsigned char)(((c >> 5) & 63) << 2),
+                                 (unsigned char)((c & 31) << 3) };
+        fwrite(rgb, 1, 3, f);
+    }
+    fclose(f);
+    printf("host: picture of swap %ld -> %s\n", at, path);
+}
+
 void lcd_swap(void)
 {
+    host_shot();
     host_poll_events();
     host_platform_present_rgb565((const uint16_t *)lcd_get_active_buffer(),
                                  GW_LCD_WIDTH, GW_LCD_HEIGHT);
@@ -383,11 +416,54 @@ void audio_clear_buffers(void)
     memset(audio_half_bufs, 0, sizeof(audio_half_bufs));
 }
 
+static int host_fast(void);
+
+/* GBA_WAV=<file>: every sample the core produces (mono, 16-bit, the core's
+ * rate), also with GBA_FAST: for listening to / comparing the audio of a
+ * replay. A minimal WAV header, its sizes patched at exit. */
+static FILE *host_wav;
+static uint32_t host_wav_bytes;
+static void host_wav_close(void)
+{
+    if (!host_wav)
+        return;
+    uint32_t riff = 36 + host_wav_bytes;
+    fseek(host_wav, 4, SEEK_SET);  fwrite(&riff, 4, 1, host_wav);
+    fseek(host_wav, 40, SEEK_SET); fwrite(&host_wav_bytes, 4, 1, host_wav);
+    fclose(host_wav);
+    host_wav = NULL;
+}
+static void host_wav_write(const int16_t *b, int n)
+{
+    static int init;
+    if (!init) {
+        init = 1;
+        const char *e = getenv("GBA_WAV");
+        if (e && e[0] && (host_wav = fopen(e, "wb"))) {
+            const uint32_t rate = GBA_SOUND_FREQUENCY, byterate = rate * 2;
+            const uint16_t fmt = 1, ch = 1, align = 2, bits = 16;
+            const uint32_t zero = 0, fmtlen = 16;
+            fwrite("RIFF", 1, 4, host_wav); fwrite(&zero, 4, 1, host_wav);
+            fwrite("WAVEfmt ", 1, 8, host_wav); fwrite(&fmtlen, 4, 1, host_wav);
+            fwrite(&fmt, 2, 1, host_wav); fwrite(&ch, 2, 1, host_wav);
+            fwrite(&rate, 4, 1, host_wav); fwrite(&byterate, 4, 1, host_wav);
+            fwrite(&align, 2, 1, host_wav); fwrite(&bits, 2, 1, host_wav);
+            fwrite("data", 1, 4, host_wav); fwrite(&zero, 4, 1, host_wav);
+            atexit(host_wav_close);
+        }
+    }
+    if (host_wav && n > 0) {
+        fwrite(b, 2, (size_t)n, host_wav);
+        host_wav_bytes += (uint32_t)n * 2;
+    }
+}
+
 void common_emu_sound_sync(bool use_nops)
 {
     (void)use_nops;
     host_poll_events();
-    if (audio_started && !audio_muted && !audio_mute) {
+    host_wav_write(audio_get_active_buffer(), audio_get_buffer_length());
+    if (audio_started && !audio_muted && !audio_mute && !host_fast()) {
         int16_t *buf = audio_get_active_buffer();
         uint16_t len = audio_get_buffer_length();
         host_platform_audio_queue(buf, (int)len);
@@ -447,13 +523,87 @@ void odroid_audio_submit(short *stereoAudioBuffer, int frameCount)
 
 /* --- Frame pacing --------------------------------------------------------- */
 
+/* GBA_FAST=1: unthrottled -- no frame pacing, no audio queue (replays and
+ * hash runs, with SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy).
+ * GBA_EXIT_FRAME=N: exit after N emulated frames.
+ * GBA_CALLGRIND_FROM=N: under valgrind --tool=callgrind --instr-atstart=no,
+ * switch the instrumentation on at emulated frame N (the same count as
+ * GBA_EXIT_FRAME: an exact window; tools/gba_callgrind_window.sh).
+ * GBA_FRAMESKIP=N: skip drawing N frames of every N+1, as the device's
+ * frameskip does (the emulation must not depend on it: REC/hash lines). */
+static int host_env_int(const char *name, int def)
+{
+    const char *e = getenv(name);
+    return e && e[0] ? atoi(e) : def;
+}
+
+static int host_fast(void)
+{
+    static int f = -1;
+    if (f < 0)
+        f = host_env_int("GBA_FAST", 0) != 0;
+    return f;
+}
+
+/* the loop's emulated frames so far (GBA_EXIT_FRAME's count), for host-only
+ * diagnostics in the core (video.cc GBA_OBJMAX) */
+unsigned host_frame_no;
+
 bool common_emu_frame_loop(void)
 {
     uint32_t now;
     uint32_t target_ms;
+    static int exit_at = -2, skip = -1, cg_from = -2;
+    static uint32_t frames;
 
     host_poll_events();
     host_maybe_quit();
+
+    if (exit_at == -2)
+        exit_at = host_env_int("GBA_EXIT_FRAME", -1);
+    if (skip < 0)
+        skip = host_env_int("GBA_FRAMESKIP", 0);
+    if (cg_from == -2)
+        cg_from = host_env_int("GBA_CALLGRIND_FROM", -1);
+    if (cg_from >= 0 && frames == (uint32_t)cg_from) {
+        CALLGRIND_ZERO_STATS;
+        CALLGRIND_START_INSTRUMENTATION;
+    }
+    {   /* GBA_DUMP=N:<file>: EWRAM (256 KB) then IWRAM (32 KB) at loop frame N,
+         * read through the core (read_memory32), for offline inspection */
+        static long dump_at = -2;
+        static char dump_path[256];
+        if (dump_at == -2) {
+            const char *e = getenv("GBA_DUMP");
+            dump_at = -1;
+            if (e && sscanf(e, "%ld:%255s", &dump_at, dump_path) != 2)
+                dump_at = -1;
+        }
+        if (dump_at >= 0 && frames == (uint32_t)dump_at) {
+            extern unsigned int read_memory32(unsigned int address);
+            FILE *f = fopen(dump_path, "wb");
+            if (f) {
+                for (uint32_t a = 0x02000000u; a < 0x02040000u; a += 4) {
+                    uint32_t w = read_memory32(a);
+                    fwrite(&w, 4, 1, f);
+                }
+                for (uint32_t a = 0x03000000u; a < 0x03008000u; a += 4) {
+                    uint32_t w = read_memory32(a);
+                    fwrite(&w, 4, 1, f);
+                }
+                fclose(f);
+                printf("host: memory of frame %ld -> %s\n", dump_at, dump_path);
+            }
+        }
+    }
+    if (exit_at >= 0 && frames >= (uint32_t)exit_at) {
+        printf("host: exit at frame %lu\n", (unsigned long)frames);
+        exit(0);
+    }
+    frames++;
+    host_frame_no = frames;
+    if (host_fast())
+        return skip <= 0 || frames % (uint32_t)(skip + 1) == 0;
 
     target_ms = common_emu_state.frame_time_10us
                     ? (uint32_t)((common_emu_state.frame_time_10us + 50) / 100)
@@ -490,11 +640,121 @@ void common_ingame_overlay(void) {}
 void common_emu_enable_dwt_cycles(void) {}
 unsigned int common_emu_get_dwt_cycles(void) { return 0; }
 void common_emu_clear_dwt_cycles(void) {}
-void cpumon_sleep(void) {}
+/* The firmware's ISR-fed PCM ring (gw_audio.c pcm_fill), for the host: the
+ * core attaches its ring, and "sleeping until the next interrupt" is that
+ * interrupt -- one DMA half played from the ring (cpumon_sleep). */
+static int16_t *host_pcm_ring;
+static int host_pcm_mask, host_pcm_owns, host_pcm_vol = 256, host_pcm_silent;
+static volatile uint16_t *host_pcm_head, *host_pcm_tail;
+
+void pcm_attach(int16_t *ring, int size, volatile uint16_t *head, volatile uint16_t *tail)
+{
+    host_pcm_ring = ring;
+    host_pcm_mask = size - 1;
+    host_pcm_head = head;
+    host_pcm_tail = tail;
+}
+void pcm_audio_enable(int on) { host_pcm_owns = on ? 1 : 0; }
+void pcm_audio_set(int vol, int play) { host_pcm_vol = vol; host_pcm_silent = !play; }
+void pcm_audio_setpos(uint32_t p) { (void)p; }
+uint32_t pcm_audio_pos(void) { return 0; }
+
+void cpumon_sleep(void)
+{
+    int16_t *buf = audio_half_bufs[audio_active_half & 1];
+    int len = audio_half_len ? audio_half_len : 1;
+
+    if (host_pcm_owns) {
+        uint16_t tail = *host_pcm_tail, head = *host_pcm_head;
+        for (int i = 0; i < len; i++) {
+            int16_t v = 0;
+            if (!host_pcm_silent && host_pcm_ring && tail != head) {
+                v = host_pcm_ring[tail];
+                tail = (uint16_t)((tail + 1) & host_pcm_mask);
+            }
+            buf[i] = (int16_t)((v * host_pcm_vol) >> 8);
+        }
+        if (!host_pcm_silent)
+            *host_pcm_tail = tail;
+    }
+    host_poll_events();
+    host_wav_write(buf, len);
+    if (audio_started && !audio_muted && !audio_mute && !host_fast()) {
+        host_platform_audio_queue(buf, len);
+        while (host_platform_audio_queued_samples() > 2400) {   /* ~50 ms queued */
+            host_platform_delay_ms(1);
+            host_poll_events();
+            host_maybe_quit();
+        }
+    }
+    audio_active_half ^= 1;
+    dma_counter++;
+    host_maybe_quit();
+}
+
+/* the speed-up setting, the LCD's swap and scan position, for the host */
+rg_app_desc_t *odroid_system_get_app(void)
+{
+    static rg_app_desc_t app;   /* speedupEnabled = SPEEDUP_1x */
+    return &app;
+}
+uint32_t lcd_is_swap_pending(void) { return 0; }
+uint32_t lcd_get_pixel_position(void) { return 100; }
 void cpumon_busy(void) {}
 void cpumon_reset(void) {}
 
 /* --- Input ---------------------------------------------------------------- */
+
+/* GBA_MONKEY=<seed>: random buttons instead of the keyboard, to get games
+ * past their menus into play without a recording (census runs, e.g.
+ * tools/gba_objmax_census.sh). A new choice every 6 frames: a direction half
+ * the time, A, B, L, R, and Start -- often in the first minute (menus),
+ * after it GBA_MONKEY_START percent of the choices (default 1: it pauses);
+ * GBA_MONKEY_MENU the first minute's (default 15; 0 from a save state).
+ * Never Select: A+B+Start+Select resets many games. Deterministic per
+ * seed. */
+static void host_monkey(odroid_gamepad_state_t *st)
+{
+    static int seed = -2, start_late, start_menu;
+    static uint32_t rng, hold, n;
+    static uint8_t keys[ODROID_INPUT_MAX];
+    if (seed == -2) {
+        seed = host_env_int("GBA_MONKEY", -1);
+        start_late = host_env_int("GBA_MONKEY_START", 1);
+        start_menu = host_env_int("GBA_MONKEY_MENU", 15);
+    }
+    if (seed < 0)
+        return;
+    if (n == 0)
+        rng = 0x9E3779B9u ^ (uint32_t)seed;
+    if (hold == 0) {
+#define RND(pct) ((rng = rng * 1664525u + 1013904223u, (rng >> 8) % 100u) < (pct))
+        memset(keys, 0, sizeof(keys));
+        hold = 6;
+        if (!RND(25)) {                          /* else: a release, for menus */
+            if (RND(50)) {
+                static const uint8_t dirs[4] = { ODROID_INPUT_UP, ODROID_INPUT_DOWN,
+                                                 ODROID_INPUT_LEFT, ODROID_INPUT_RIGHT };
+                rng = rng * 1664525u + 1013904223u;
+                keys[dirs[(rng >> 12) & 3]] = 1;
+            }
+            keys[ODROID_INPUT_A] = RND(50);
+            keys[ODROID_INPUT_B] = RND(30);
+            keys[ODROID_INPUT_X] = RND(10);
+            keys[ODROID_INPUT_Y] = RND(10);
+            keys[ODROID_INPUT_START] = RND(n < 3600 ? (uint32_t)start_menu : (uint32_t)start_late);
+        }
+#undef RND
+    }
+    hold--;
+    n++;
+    st->bitmask = 0;
+    for (int k = 0; k < ODROID_INPUT_MAX; k++) {
+        st->values[k] = keys[k];
+        if (keys[k])
+            st->bitmask |= (uint16_t)(1u << k);
+    }
+}
 
 void odroid_input_read_gamepad(odroid_gamepad_state_t *out_state)
 {
@@ -508,6 +768,7 @@ void odroid_input_read_gamepad(odroid_gamepad_state_t *out_state)
         if (host_pad.values[i])
             out_state->bitmask |= (uint16_t)(1u << i);
     }
+    host_monkey(out_state);
     host_maybe_quit();
 }
 
@@ -734,6 +995,13 @@ void odroid_system_init(int app_id, int sampleRate)
     odroid_audio_init(sampleRate);
 }
 
+/* the device returns to the launcher; the host has none: quit */
+void odroid_system_switch_app(int app)
+{
+    printf("host: switch_app(%d), exiting\n", app);
+    exit(app == 0 ? 1 : 0);
+}
+
 void odroid_system_emu_init(state_handler_t load_cb, state_handler_t save_cb,
                             screenshot_handler_t screenshot_cb,
                             shutdown_handler_t shutdown_cb,
@@ -934,10 +1202,31 @@ void imlib_draw_image(image_t *dst_img, image_t *src_img, int dst_x_start, int d
 static odroid_display_scaling_t host_scaling = ODROID_DISPLAY_SCALING_FIT;
 static odroid_display_filter_t host_filter = ODROID_DISPLAY_FILTER_OFF;
 
-odroid_display_scaling_t odroid_display_get_scaling_mode(void) { return host_scaling; }
+odroid_display_scaling_t odroid_display_get_scaling_mode(void)
+{
+    static int env = -1;
+    if (env < 0) {
+        const char *e = getenv("GBA_SCALING");
+        env = 0;
+        if (e) {
+            env = 1;
+            host_scaling = !strcmp(e, "off") ? ODROID_DISPLAY_SCALING_OFF :
+                           !strcmp(e, "full") ? ODROID_DISPLAY_SCALING_FULL : ODROID_DISPLAY_SCALING_FIT;
+            if (getenv("GBA_FILTER") && !strcmp(getenv("GBA_FILTER"), "soft"))
+                host_filter = ODROID_DISPLAY_FILTER_SOFT;
+        }
+    }
+    return host_scaling;
+}
 void odroid_display_set_scaling_mode(odroid_display_scaling_t mode) { host_scaling = mode; }
 odroid_display_filter_t odroid_display_get_filter_mode(void) { return host_filter; }
 void odroid_display_set_filter_mode(odroid_display_filter_t mode) { host_filter = mode; }
+
+/* the firmware's folder creation (one level is all the host needs: host_saves) */
+int odroid_sdcard_mkdir(const char *dir)
+{
+    return (mkdir(dir, 0777) == 0 || errno == EEXIST) ? 0 : -1;
+}
 
 char *odroid_system_get_path(emu_path_type_t type, const char *romPath)
 {

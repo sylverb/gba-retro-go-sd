@@ -41,8 +41,18 @@ HOST_INC_ROOT := $(GNW_CORE_SDK)/include
 # Device entry is CORE_ENTRY (app_main_gba); host_main.c calls HOST_CORE_ENTRY.
 HOST_CORE_ENTRY ?= $(CORE_ENTRY)
 
+# HOST_PCHIST=0: no PC histogram (GBA_PCHIST): the Thumb handlers then end
+# with the device's own threaded tails (cpu.cc THUMB_NEXT), not the shared
+# copy every host hook takes -- for checking those tails on the host.
+HOST_PCHIST ?= 1
+ifeq ($(HOST_PCHIST),1)
+HOST_PCHIST_DEF := -DGBA_PCHIST=1
+endif
+
 HOST_DEFS := \
 	-DHOST_BUILD=1 \
+	-DGBA_ICOUNT=1 \
+	$(HOST_PCHIST_DEF) \
 	-DHOST_SDL=$(HOST_SDL) \
 	-DHOST_SCALE=$(HOST_SCALE) \
 	-DHOST_CORE_ENTRY=$(HOST_CORE_ENTRY) \
@@ -72,9 +82,11 @@ HOST_CFLAGS := -O2 -g -Wall -Wextra -std=c11 \
 	-include host/stubs/config.h \
 	$(HOST_DEFS) $(HOST_INCLUDES) $(GBA_HOST_WARN_OFF)
 
+# HOST_EXTRA_DEFS: debug switches for the C++ core, e.g.
+# HOST_EXTRA_DEFS=-DGBA_PC_CHECK (touch the source: objects are not rebuilt)
 HOST_CXXFLAGS := -O2 -g -Wall -Wextra -std=c++17 -fno-rtti -fno-exceptions \
 	-include host/stubs/config.h \
-	$(HOST_DEFS) $(HOST_INCLUDES) $(GBA_HOST_WARN_OFF)
+	$(HOST_DEFS) $(HOST_INCLUDES) $(GBA_HOST_WARN_OFF) $(HOST_EXTRA_DEFS)
 
 # Device .S (Thumb/ARM) is not used on host — BIOS comes from host_gba_bios.S.
 # Soften ARM-only bilinear; stub imlib_draw_image in host_emu.c.
@@ -119,6 +131,9 @@ $(HOST_BUILD_DIR)/host/%.o: host/%.c
 	$(V)mkdir -p $(dir $@)
 	$(V)$(ECHO) [ CC HOST ] $<
 	$(V)$(HOST_CC) $(HOST_CFLAGS) -MMD -MP -MF"$(@:%.o=%.d)" -c $< -o $@
+
+# the BIOS image is .incbin'd: a change to it must reassemble the object
+$(HOST_BUILD_DIR)/host/host_gba_bios.o: src/gpsp/bios/open_gba_bios.bin
 
 $(HOST_BUILD_DIR)/host/%.o: host/%.S
 	$(V)mkdir -p $(dir $@)

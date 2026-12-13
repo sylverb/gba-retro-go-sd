@@ -19,6 +19,7 @@
 
 #include "common.h"
 #include "streams/file_stream.h"
+#include "gba_hle.h"
 
 /* Sound */
 #define gbc_sound_tone_control_low(channel, regn)                             \
@@ -356,10 +357,30 @@ u8 bios_rom[1024 * 16];
 
 
 // Up to 128kb, store SRAM, flash ROM, or EEPROM here.
-u8 gamepak_backup[1024 * 128];
+/* The cart save: 64 KB, 16 slots of 4 KB each holding a sector of bank 0 or
+ * 1 of a 1 Mbit flash (the others on file, src/porting/gba_backup_bank.c).
+ * Every access makes sure its sector is the one in its slot; a write marks
+ * the slot changed. */
+u8 gamepak_backup[1024 * 64];
+#include "../porting/gba_backup_bank.h"
+#define BACKUP_SECT(b, a) {                                                   \
+  u32 _s = ((a) >> 12) & 15;                                                  \
+  if (((backup_sect_owner >> _s) & 1) != (b)) gba_backup_take((b), _s, 0);    \
+}
+#define BACKUP_WROTE(a) (backup_sect_dirty |= 1u << (((a) >> 12) & 15))
 
 u32 dma_bus_val;
 dma_transfer_type dma[4];
+/* set by load_gamepak before anything runs; at the end of .bss (a .data
+ * word here would move all the RAM code after it) */
+#ifndef HOST_BUILD
+u32 game_hle_pc __attribute__((section(".gba_tail_bss")));
+u32 game_hle_size __attribute__((section(".gba_tail_bss")));
+unsigned long long (*game_hle_fn)(u32, s32, u32) __attribute__((section(".gba_tail_bss")));
+#else
+u32 game_hle_pc, game_hle_size;
+unsigned long long (*game_hle_fn)(u32, s32, u32);
+#endif
 
 // ROM memory is allocated in blocks of 1MB to better map the native block
 // mapping system. We will try to allocate 32 of them to allow loading
@@ -468,18 +489,36 @@ void reload_timing_info()
   }
 }
 
+extern u32 gba_idle_sidefx;   /* src/porting/gba_idle.c */
+
+/* An accelerometer in the SRAM range of an EEPROM cart (Yoshi's Universal
+ * Gravitation): tilt_read / tilt_write, below with the gyro, through
+ * pointers load_gamepak sets (a direct call from this RAM code into the
+ * flash would add linker veneers in front of the renderers) */
+#ifndef HOST_BUILD
+#define TILT_TAIL __attribute__((section(".gba_tail_bss")))
+#else
+#define TILT_TAIL
+#endif
+static bool tilt_enabled TILT_TAIL;
+static u8 (*tilt_read_hook)(u32 address) TILT_TAIL;
+static void (*tilt_write_hook)(u32 address, u32 value) TILT_TAIL;
+
 u8 read_backup(u32 address)
 {
   u8 value = 0;
+  gba_idle_sidefx++;     /* flash command state (gba_idle.c) */
 
   if(backup_type == BACKUP_EEPROM)
-    return 0xff;
+    return tilt_read_hook ? tilt_read_hook(address) : 0xff;
 
   if(backup_type == BACKUP_UNKN)
     backup_type = BACKUP_SRAM;
 
-  if(backup_type == BACKUP_SRAM)
+  if(backup_type == BACKUP_SRAM) {
+    BACKUP_SECT(0, address);
     value = gamepak_backup[address];
+  }
   else if(flash_mode == FLASH_ID_MODE)
   {
     if (flash_bank_cnt == FLASH_SIZE_128KB)
@@ -513,8 +552,8 @@ u8 read_backup(u32 address)
   }
   else
   {
-    u32 fulladdr = address + 64*1024*flash_bank_num;
-    value = gamepak_backup[fulladdr];
+    BACKUP_SECT(flash_bank_num, address);
+    value = gamepak_backup[address];
   }
 
   return value;
@@ -664,6 +703,7 @@ void function_cc write_eeprom(u32 unused_address, u32 value)
 u32 function_cc read_eeprom(void)
 {
   u32 value;
+  gba_idle_sidefx++;     /* the bit counter advances (gba_idle.c) */
 
   switch(eeprom_mode)
   {
@@ -1079,6 +1119,7 @@ cpu_alert_type function_cc write_io_register32(u32 address, u32 value)
   u16 val16 = (value << 8) | value;                                           \
   address16(palette_ram, aladdr) = eswap16(val16);                            \
   address16(palette_ram_converted, aladdr) = convert_palette(val16);          \
+  PALETTE_CHANGED(aladdr);                                                    \
 }
 
 #define write_palette16(address, value)                                       \
@@ -1087,6 +1128,7 @@ cpu_alert_type function_cc write_io_register32(u32 address, u32 value)
   address16(palette_ram, palette_address) = eswap16(value);                   \
   value = convert_palette(value);                                             \
   address16(palette_ram_converted, palette_address) = value;                  \
+  PALETTE_CHANGED(palette_address);                                           \
 }                                                                             \
 
 #define write_palette32(address, value)                                       \
@@ -1099,6 +1141,8 @@ cpu_alert_type function_cc write_io_register32(u32 address, u32 value)
   address16(palette_ram_converted, palette_address + 2) = value_high;         \
   value_low = convert_palette(value_low);                                     \
   address16(palette_ram_converted, palette_address) = value_low;              \
+  PALETTE_CHANGED(palette_address);                                           \
+  PALETTE_CHANGED(palette_address + 2);                                       \
 }                                                                             \
 
 
@@ -1106,8 +1150,11 @@ void function_cc write_backup(u32 address, u32 value)
 {
   value &= 0xFF;
 
-  if(backup_type == BACKUP_EEPROM)
+  if(backup_type == BACKUP_EEPROM) {
+    if (tilt_write_hook)
+      tilt_write_hook(address, value);
     return;
+  }
 
   if(backup_type == BACKUP_UNKN)
     backup_type = BACKUP_SRAM;
@@ -1164,7 +1211,7 @@ void function_cc write_backup(u32 address, u32 value)
           // Erase chip
           if(flash_mode == FLASH_ERASE_MODE)
           {
-            memset(gamepak_backup, 0xFF, 1024 * 128);
+            gba_backup_chip_erase();    /* RAM and the sectors on file */
             flash_mode = FLASH_BASE_MODE;
           }
           break;
@@ -1174,8 +1221,11 @@ void function_cc write_backup(u32 address, u32 value)
       }
       flash_command_position = 0;
     }
-    if(backup_type == BACKUP_SRAM)
+    if(backup_type == BACKUP_SRAM) {
+      BACKUP_SECT(0, 0x5555);
       gamepak_backup[0x5555] = value;
+      BACKUP_WROTE(0x5555);
+    }
   }
   else
 
@@ -1188,8 +1238,13 @@ void function_cc write_backup(u32 address, u32 value)
      (flash_mode == FLASH_ERASE_MODE) && (value == 0x30))
     {
       // Erase sector
-      u32 fulladdr = (address & 0xF000) + 64*1024*flash_bank_num;
-      memset(&gamepak_backup[fulladdr], 0xFF, 1024 * 4);
+      {   /* the sector's old contents are not needed: no read */
+        u32 _s = (address >> 12) & 15;
+        if (((backup_sect_owner >> _s) & 1) != flash_bank_num)
+          gba_backup_take(flash_bank_num, _s, 1);
+      }
+      memset(&gamepak_backup[address & 0xF000], 0xFF, 1024 * 4);
+      BACKUP_WROTE(address);
       flash_mode = FLASH_BASE_MODE;
       flash_command_position = 0;
     }
@@ -1207,8 +1262,9 @@ void function_cc write_backup(u32 address, u32 value)
     if((flash_command_position == 0) && (flash_mode == FLASH_WRITE_MODE))
     {
       // Write value to flash ROM
-      u32 fulladdr = address + 64*1024*flash_bank_num;
-      gamepak_backup[fulladdr] = value;
+      BACKUP_SECT(flash_bank_num, address);
+      gamepak_backup[address] = value;
+      BACKUP_WROTE(address);
       flash_mode = FLASH_BASE_MODE;
     }
     else
@@ -1216,7 +1272,9 @@ void function_cc write_backup(u32 address, u32 value)
     if(backup_type == BACKUP_SRAM)
     {
       // Write value to SRAM
+      BACKUP_SECT(0, address);
       gamepak_backup[address] = value;
+      BACKUP_WROTE(address);
     }
   }
 }
@@ -1261,6 +1319,13 @@ typedef enum
 #define RTC_WRITE_STATUS              2
 
 static bool rtc_enabled = false, rumble_enabled = false;
+#ifndef HOST_BUILD
+#define GYRO_TAIL __attribute__((section(".gba_tail_bss")))   /* no .bss shift */
+#else
+#define GYRO_TAIL
+#endif
+static bool gyro_enabled GYRO_TAIL;   /* load_gamepak sets it, init_memory the rest */
+static void (*gpio_hook)(u8 oldv) GYRO_TAIL;   /* write_gpio's devices: gpio_rumble* */
 
 /* Did the cart end up with a working clock?
  *
@@ -1317,12 +1382,139 @@ static void rtc_init_base_time(void)
   rtc_base_time = (s64)t;
 }
 
+/* the record/replay's power-on (src/porting/gba_rec.c): a replay runs the
+ * cart clock from the base time it was recorded with */
+s64 gba_rtc_base_get(void) { return rtc_base_time; }
+void gba_rtc_base_set(s64 t) { rtc_base_time = t; }
+
 static time_t rtc_current_time(void)
 {
   return (time_t)(rtc_base_time +
                   (s64)((double)frame_counter * GBA_FRAME_SECONDS));
 }
 
+
+/* The rotation sensor of WarioWare: Twisted! (a gyroscope behind the cart's
+ * GPIO, mGBA's model): pin 0 high samples it, each falling edge of pin 1
+ * shifts the 16-bit sample out on pin 2, MSB first. At rest it reads 0x6C0;
+ * turning adds or subtracts (gyro_offset), ramping while it is held.
+ * It is driven from the keys (gba_tilt_keys): GBA Select -- the TIME button,
+ * which these games do not use -- toggles tilt mode, and in it Left and Right
+ * turn the sensor instead of reaching the game. Derived from the key word
+ * alone, so a recording replays it; reset with the machine (init_memory). */
+static u16 gyro_sample GYRO_TAIL;
+static bool gyro_edge GYRO_TAIL;
+static s32 gyro_offset GYRO_TAIL, gyro_hold GYRO_TAIL;
+static bool tilt_select_prev GYRO_TAIL;
+bool gba_tilt_on GYRO_TAIL;   /* tilt mode: also read by the renderer (its badge) */
+
+/* The accelerometer of Yoshi's Universal Gravitation (GBATEK "GBA Cart Tilt
+ * Sensor", mGBA's model): 0x55 to 0x0E008000 then 0xAA to 0x0E008100 take a
+ * sample; X is 12 bits at 0x0E008200 (low) / 0x0E008300 (high nibble, bit 7
+ * ready), Y at 0x0E008400 / 0x0E008500. At rest X 0x392, Y 0x3A0 (a real
+ * cart's centre); a tilt moves X by TILT_X_FULL, about a real cart's full
+ * range. The game reads X as three states (level, left, right) against
+ * thresholds it calibrates, so a held key is a full tilt: in tilt mode L
+ * tilts left and R right, instead of reaching the game (they only flip the
+ * Eggling Book's pages). Y stays at rest (the game only calibrates with it). */
+#define TILT_X_REST  0x392
+#define TILT_Y_REST  0x3A0
+#define TILT_X_FULL  0xE0
+static u16 tilt_x GYRO_TAIL, tilt_y GYRO_TAIL;
+static s16 tilt_offset GYRO_TAIL;
+static bool tilt_armed GYRO_TAIL;   /* 0x55 written, waiting for the 0xAA */
+
+static GBA_COLD __attribute__((noinline)) u8 tilt_read(u32 address)
+{
+  switch (address) {
+  case 0x8200: return tilt_x & 0xFF;
+  case 0x8300: return ((tilt_x >> 8) & 0xF) | 0x80;   /* always ready */
+  case 0x8400: return tilt_y & 0xFF;
+  case 0x8500: return (tilt_y >> 8) & 0xF;
+  default:     return 0xFF;                            /* as with no sensor */
+  }
+}
+
+static GBA_COLD __attribute__((noinline)) void tilt_write(u32 address, u32 value)
+{
+  if (address == 0x8000)
+    tilt_armed = value == 0x55;
+  else if (address == 0x8100) {
+    if (value == 0xAA && tilt_armed) {
+      tilt_x = (u16)(TILT_X_REST + tilt_offset);
+      tilt_y = TILT_Y_REST;
+    }
+    tilt_armed = false;
+  }
+}
+
+/* a motion sensor the keys drive: the gyro or the accelerometer */
+GBA_COLD bool gba_gyro_is_enabled(void)
+{
+  return gyro_enabled || tilt_enabled;
+}
+
+#define GYRO_RATE_START  0x100   /* the offset on the first frame held */
+#define GYRO_RATE_STEP   0x14    /* added per frame held */
+#define GYRO_RATE_MAX    0x380
+
+/* dir: bit 0 one way, bit 1 the other (both or none: at rest) */
+static void gba_gyro_input(u32 dir)
+{
+  dir &= 3;
+  if (dir == 0 || dir == 3) {
+    gyro_hold = 0;
+    gyro_offset = 0;
+    return;
+  }
+  s32 rate = GYRO_RATE_START + gyro_hold * GYRO_RATE_STEP;
+  if (rate > GYRO_RATE_MAX)
+    rate = GYRO_RATE_MAX;
+  else
+    gyro_hold++;
+  gyro_offset = (dir == 1) ? -rate : rate;
+}
+
+/* gba_set_keys' word on a motion-sensor cart: the keys the game sees */
+GBA_COLD u32 gba_tilt_keys(u32 keys)
+{
+  bool sel = (keys & 0x004) != 0;
+  u32 dir = 0;
+  if (sel && !tilt_select_prev)
+    gba_tilt_on = !gba_tilt_on;
+  tilt_select_prev = sel;
+  keys &= ~0x004u;
+  if (tilt_enabled) {
+    /* the accelerometer: L / R (Yoshi walks with the D-pad meanwhile) */
+    if (gba_tilt_on) {
+      dir = ((keys >> 9) & 1) | (((keys >> 8) & 1) << 1);   /* L, R */
+      keys &= ~0x300u;
+    }
+    tilt_offset = dir == 1 ? -TILT_X_FULL : dir == 2 ? TILT_X_FULL : 0;
+    return keys;
+  }
+  if (gba_tilt_on) {
+    dir = ((keys >> 5) & 1) | (((keys >> 4) & 1) << 1);   /* Left, Right */
+    keys &= ~0x030u;
+  }
+  gba_gyro_input(dir);
+  return keys;
+}
+
+static GBA_COLD __attribute__((noinline)) void gyro_read_pins(void)
+{
+  u8 pins = gpio_regs[0];
+  if (pins & 1)
+    gyro_sample = (u16)(0x6C0 + gyro_offset);
+  if (gyro_edge && !(pins & 2)) {
+    u32 bit = gyro_sample >> 15;
+    gyro_sample <<= 1;
+    /* driven by the sensor only where the port is an input (direction 0) */
+    if (!(gpio_regs[1] & 0x4))
+      gpio_regs[0] = (gpio_regs[0] & ~0x4) | (bit << 2);
+  }
+  gyro_edge = (pins & 2) != 0;
+}
 
 // Rumble trackin vars, not really preserved (it's just aproximate)
 static u32 rumble_enable_tick, rumble_ticks;
@@ -1340,7 +1532,7 @@ static u8 encode_bcd(u8 value)
 }
 
 void update_gpio_romregs() {
-  if (rtc_enabled || rumble_enabled) {
+  if (rtc_enabled || rumble_enabled) {   /* a gyro cart has rumble too */
     // Update the registers in the ROM mapped buffer.
     u8 *map = memory_map_read[0x8000000 >> 15];
     if (map) {
@@ -1472,6 +1664,23 @@ void write_rumble(bool oldv, bool newv) {
   }
 }
 
+/* write_gpio's cart devices on its pins (gpio_hook, set by load_gamepak):
+ * the rumble motor's pin 3, and a gyro cart's sensor on pins 0-2. In the
+ * flash, through a pointer: a direct call from RAM would need a veneer, and
+ * the linker puts those in front of the rotated/scaled renderers. */
+static GBA_COLD void gpio_rumble(u8 oldv)
+{
+  u8 newv = gpio_regs[0];
+  if ((oldv ^ newv) & 0x8)
+    write_rumble(oldv & 0x8, newv & 0x8);
+}
+
+static GBA_COLD void gpio_rumble_gyro(u8 oldv)
+{
+  gpio_rumble(oldv);
+  gyro_read_pins();
+}
+
 void rumble_frame_reset() {
   // Reset the tick initial value to frame start (only if active)
   rumble_ticks = 0;
@@ -1508,12 +1717,32 @@ void function_cc write_gpio(u32 address, u32 value) {
   if (rtc_enabled && (prev_value & 0x7) != (gpio_regs[0] & 0x7))
     write_rtc(prev_value & 0x7, gpio_regs[0] & 0x7);
 
-  if (rumble_enabled && (prev_value & 0x8) != (gpio_regs[0] & 0x8))
-    write_rumble(prev_value & 0x8, gpio_regs[0] & 0x8);
+  if (gpio_hook)   /* rumble, a gyro sensor */
+    gpio_hook(prev_value);
 
   // Reflect the values
   update_gpio_romregs();
 }
+
+#ifndef HOST_BUILD
+/* ld/layout: padding in write_gpio's and write_backup's sections (in
+ * front of each function; these sections, opened here first, also put
+ * write_backup right behind write_gpio), so the RAM code behind them (the
+ * memory handlers: read_memory*, write_memory*,
+ * dma_transfer, write_io_register16) stays at its measured place: what
+ * write_gpio lost when gpio_hook took the rumble/gyro work out, less what
+ * read_backup and write_backup gained for the accelerometer (0x0c + 0x18).
+ * Two pads, not one: write_gpio is 4 bytes longer when it starts 8-aligned
+ * (its literal pool), so its pad alone lands 4 bytes either side. If any of
+ * the three functions changes size, change these so that read_memory8
+ * keeps its address. */
+__asm__(".pushsection .text.write_gpio,\"ax\",%progbits\n\t"
+        ".space 0x3c\n\t"
+        ".popsection\n\t"
+        ".pushsection .text.write_backup,\"ax\",%progbits\n\t"
+        ".space 0x4\n\t"
+        ".popsection");
+#endif
 
 #define write_gpio8()                                                         \
 
@@ -1635,20 +1864,27 @@ u32 function_cc read_memory32(u32 address)
   return value;
 }
 
+/* Every store, and every read with a side effect, counts here: the generic
+ * idle skip (src/porting/gba_idle.c) only repeats a pass that made none. */
+extern u32 gba_idle_sidefx;
+
 cpu_alert_type function_cc write_memory8(u32 address, u8 value)
 {
+  gba_idle_sidefx++;
   write_memory(8);
   return CPU_ALERT_NONE;
 }
 
 cpu_alert_type function_cc write_memory16(u32 address, u16 value)
 {
+  gba_idle_sidefx++;
   write_memory(16);
   return CPU_ALERT_NONE;
 }
 
 cpu_alert_type function_cc write_memory32(u32 address, u32 value)
 {
+  gba_idle_sidefx++;
   write_memory(32);
   return CPU_ALERT_NONE;
 }
@@ -1667,6 +1903,8 @@ typedef struct
 #define FLAGS_RUMBLE         0x0200   // Enables GPIO3 rumble support.
 #define FLAGS_RTC            0x0400   // Enables RTC support by default.
 #define FLAGS_EEPROM         0x0800   // Forces EEPROM storage.
+#define FLAGS_GYRO           0x1000   // A rotation sensor on GPIO0-2 (WarioWare: Twisted!).
+#define FLAGS_TILT           0x2000   // An accelerometer at 0x0E008000 (Yoshi's Universal Gravitation).
 
 #define FLAGS_SERIAL         0x8000   // Configure a serial mode by default.
 #define FLAGS_SERIAL_MASK    0x00FF
@@ -1705,6 +1943,12 @@ static void load_game_config_over(const char *gamecode)
 
      if (gbaover[i].flags & FLAGS_RUMBLE)
        rumble_enabled = true;
+
+     if (gbaover[i].flags & FLAGS_GYRO)
+       gyro_enabled = true;
+
+     if (gbaover[i].flags & FLAGS_TILT)
+       tilt_enabled = true;
 
      if (gbaover[i].flags & FLAGS_EEPROM)
        backup_type_reset = BACKUP_EEPROM;
@@ -2372,9 +2616,19 @@ bool gamepak_must_swap(void)
   return gamepak_buffer_count * gamepak_buffer_blocksize < gamepak_size;
 }
 
-void init_memory(void)
+GBA_COLD void init_memory(void)
 {
   u32 map_offset = 0, i;
+
+  /* the rotation sensor and tilt mode start at rest (a replay's power-on) */
+  gyro_sample = 0;
+  gyro_edge = false;
+  gyro_offset = gyro_hold = 0;
+  gba_tilt_on = tilt_select_prev = false;
+  tilt_x = TILT_X_REST;
+  tilt_y = TILT_Y_REST;
+  tilt_offset = 0;
+  tilt_armed = false;
 
   for (i = 0; i < DMA_CHAN_CNT; i++)
   {
@@ -2510,7 +2764,7 @@ static bool memory_check_savestate_common(const u8 *src, bool with_bulk)
 }
 
 
-static bool memory_read_savestate_common(const u8 *src, bool with_bulk)
+GBA_COLD static bool memory_read_savestate_common(const u8 *src, bool with_bulk)
 {
   int i;
   u32 rtc_data_array[2];
@@ -2612,7 +2866,7 @@ const gba_bulk_region_t *gba_bulk_regions(unsigned *count)
   return bulk_regions;
 }
 
-static unsigned memory_write_savestate_common(u8 *dst, bool with_bulk)
+GBA_COLD static unsigned memory_write_savestate_common(u8 *dst, bool with_bulk)
 {
   int i;
   u8 *wbptr, *wbptr2, *startp = dst;
@@ -2896,33 +3150,29 @@ static bool rom_is_pokemon_family(const u8 *rom)
 
 static void normalize_blank_backup_for_detected_type(void)
 {
-  u32 i;
-  u32 size = 0;
-  bool all_zero = true;
+  bool two_banks = backup_type_reset == BACKUP_FLASH && flash_bank_cnt == FLASH_SIZE_128KB;
 
-  if (backup_type_reset == BACKUP_FLASH)
-    size = (flash_bank_cnt == FLASH_SIZE_128KB) ? (128 * 1024) : (64 * 1024);
-  else if (backup_type_reset == BACKUP_EEPROM)
-    size = 8 * 1024;
-  else if (backup_type_reset == BACKUP_SRAM)
-    size = 32 * 1024;
-
-  if (!size)
+  if (backup_type_reset != BACKUP_FLASH && backup_type_reset != BACKUP_EEPROM &&
+      backup_type_reset != BACKUP_SRAM)
     return;
-
-  for (i = 0; i < size; i++)
-  {
-    if (gamepak_backup[i] != 0x00)
-    {
-      all_zero = false;
-      break;
-    }
-  }
 
   // Some frontends create blank save files filled with 0x00.
   // Real flash/EEPROM idle state is 0xFF; normalize it for first boot.
-  if (all_zero)
+  // (The first 8/32/64 KB, as the type's size; a 1 Mbit flash: both banks.
+  // The bytes past the type's size are 0xFF in a blank save written here.)
+  u32 size = backup_type_reset == BACKUP_EEPROM ? 8 * 1024 :
+             backup_type_reset == BACKUP_SRAM   ? 32 * 1024 : 64 * 1024;
+  for (u32 i = 0; i < size; i++)
+    if (gamepak_backup[i] != 0x00)
+      return;
+  if (two_banks && !gba_backup_all_zero(1))
+    return;
+  if (two_banks)
+    gba_backup_chip_erase();      /* both banks */
+  else {
     memset(gamepak_backup, 0xFF, size);
+    backup_sect_dirty = 0xFFFFu;
+  }
 }
 
 /* Every save-type signature, in ONE pass.
@@ -3034,7 +3284,7 @@ static void detect_backup_subcircuit(const u8 *rom, u32 rom_size)
   }
 }
 
-u32 load_gamepak(const struct retro_game_info* info, const char *name,
+GBA_COLD u32 load_gamepak(const struct retro_game_info* info, const char *name,
                  int force_rtc, int force_rumble, int force_serial)
 {
    char game_code[5] = {0,0,0,0,0};
@@ -3069,11 +3319,18 @@ u32 load_gamepak(const struct retro_game_info* info, const char *name,
 
    idle_loop_target_pc = 0xFFFFFFFF;
    idle_loop_cond = IDLE_COND_ALWAYS;
+   gba_hle_select(game_code);   /* a game's native routine, if it has one (src/hle) */
    translation_gate_targets = 0;
    flash_device_id = FLASH_DEVICE_MACRONIX_64KB;
    flash_bank_cnt = FLASH_SIZE_64KB;
    rtc_enabled = false;
    rumble_enabled = false;
+   gyro_enabled = false;
+   tilt_enabled = false;
+   gpio_hook = NULL;
+   gyro_sample = 0;
+   gyro_edge = false;
+   gyro_offset = gyro_hold = 0;
    backup_type_reset = BACKUP_UNKN;
    serial_mode = force_serial;
 
@@ -3088,7 +3345,14 @@ u32 load_gamepak(const struct retro_game_info* info, const char *name,
 
    if (backup_type_reset == BACKUP_UNKN)
    {
-      u32 scan_size = gamepak_size < (1024*1024) ? gamepak_size : (1024*1024);
+      /* the file's own bytes: gamepak_size is rounded up to 32 KB pages, and
+       * a mapped cart (XIP) ends at its last byte -- the scan read up to
+       * 32 KB behind a file that is not a whole number of pages (homebrew:
+       * a fault on the host, whatever follows in the flash on the device,
+       * where a signature there would pick the wrong save type) */
+      u32 scan_size = gamepak_xip_base && gamepak_xip_size < gamepak_size ? gamepak_xip_size : gamepak_size;
+      if (scan_size > 1024*1024)
+        scan_size = 1024*1024;
       detect_backup_subcircuit(rom_base, scan_size);
    }
 
@@ -3157,6 +3421,14 @@ u32 load_gamepak(const struct retro_game_info* info, const char *name,
       rtc_enabled = (force_rtc == FEAT_ENABLE);
    if (force_rumble != FEAT_AUTODETECT)
       rumble_enabled = (force_rumble == FEAT_ENABLE);
+   /* A gyro cart needs its GPIO port visible (update_gpio_romregs tests the
+    * clock and rumble flags): it keeps rumble on even where the front-end has
+    * no motor -- the motor's on-time bookkeeping is all that costs. */
+   if (gyro_enabled)
+      rumble_enabled = true;
+   gpio_hook = gyro_enabled ? gpio_rumble_gyro : rumble_enabled ? gpio_rumble : NULL;
+   tilt_read_hook = tilt_enabled ? tilt_read : NULL;
+   tilt_write_hook = tilt_enabled ? tilt_write : NULL;
 
    /* Capture the RTC baseline once per content load (and only here -
     * not in init_memory/reset_gba, so a retro_reset does not change the
