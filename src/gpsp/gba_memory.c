@@ -461,6 +461,11 @@ u32 flash_bank_cnt;
 
 u32 flash_device_id = FLASH_DEVICE_MACRONIX_64KB;
 
+/* Set at load when the cart's flash save routines were rewritten to talk
+ * to an EZ-Flash mapper and store bytes like SRAM (typical Pokemon 128K
+ * patches). The 64 KB window and bank files stay those of 1 Mbit flash. */
+static bool ezflash_sram;
+
 void reload_timing_info()
 {
   int i;
@@ -1156,6 +1161,17 @@ void function_cc write_backup(u32 address, u32 value)
     return;
   }
 
+  /* EZ-Flash 1Mbit SRAM patches: the game stores the save with plain
+   * STRB into the 64 KB window, after selecting the bank through the
+   * cart mapper (see ezflash_mapper_write). */
+  if (ezflash_sram)
+  {
+    BACKUP_SECT(flash_bank_num, address);
+    gamepak_backup[address] = value;
+    BACKUP_WROTE(address);
+    return;
+  }
+
   if(backup_type == BACKUP_UNKN)
     backup_type = BACKUP_SRAM;
 
@@ -1698,6 +1714,23 @@ float rumble_active_pct() {
   return active_ticks / (GBC_BASE_RATE / 60);
 }
 
+/* EZ-Flash mapper: 16-bit writes in ROM space. Bank select is
+ * 0x09C00000 with (bank << 4) + 0x10, i.e. 0x10 / 0x20 for a 1 Mbit save. */
+static void ezflash_mapper_write(u32 address, u32 value)
+{
+  if (!ezflash_sram)
+    return;
+  if ((address & 0x0FFFFFFE) == 0x09C00000)
+    flash_bank_num = (value >= 0x20) ? 1 : 0;
+}
+
+#define ezflash_mapper_write8()                                               \
+
+#define ezflash_mapper_write16()                                              \
+  ezflash_mapper_write(address, value)                                        \
+
+#define ezflash_mapper_write32()                                              \
+
 void function_cc write_gpio(u32 address, u32 value) {
   u8 prev_value = gpio_regs[0];
   switch(address) {
@@ -1796,6 +1829,10 @@ __asm__(".pushsection .text.write_gpio,\"ax\",%progbits\n\t"
       break;                                                                  \
                                                                               \
     case 0x09:                                                                \
+      /* gamepak ROM space; EZ-Flash mapper registers sit here */             \
+      ezflash_mapper_write##type();                                           \
+      break;                                                                  \
+                                                                              \
     case 0x0A:                                                                \
     case 0x0B:                                                                \
     case 0x0C:                                                                \
@@ -3133,6 +3170,61 @@ static u32 rom_scan_signatures_in_memory(void)
   return found;
 }
 
+/* EZ-Flash 1Mbit SRAM patches leave the mapper unlock / bank registers as
+ * literal addresses in the rewritten save library (0x09FE0000, 0x09C00000).
+ * Official carts do not contain those words. */
+static GBA_COLD bool rom_has_ezflash_sram_patch(void)
+{
+  bool have_fe = false, have_c0 = false;
+
+  if (gamepak_xip_base)
+  {
+    u32 size = gamepak_xip_size;
+    u32 off;
+    for (off = 0; off + 4 <= size; off += 4)
+    {
+      u32 word;
+      memcpy(&word, &gamepak_xip_base[off], 4);
+      if (word == 0x09FE0000)
+        have_fe = true;
+      else if (word == 0x09C00000)
+        have_c0 = true;
+      if (have_fe && have_c0)
+        return true;
+      if ((off & 0xFFFF) == 0)
+        gba_scan_yield();
+    }
+    return false;
+  }
+
+  /* Host / buffered carts: walk the 1 MB chunks already in RAM so the
+   * page cache is left as load_gamepak_raw mapped it. */
+  {
+    u32 size_left = gamepak_size;
+    u32 buf_idx = 0;
+    while (size_left > 0 && buf_idx < gamepak_buffer_count)
+    {
+      u32 chunk_size = (size_left > gamepak_buffer_blocksize) ? gamepak_buffer_blocksize : size_left;
+      const u8 *chunk = gamepak_buffers[buf_idx];
+      u32 i;
+      for (i = 0; i + 4 <= chunk_size; i += 4)
+      {
+        u32 word;
+        memcpy(&word, &chunk[i], 4);
+        if (word == 0x09FE0000)
+          have_fe = true;
+        else if (word == 0x09C00000)
+          have_c0 = true;
+        if (have_fe && have_c0)
+          return true;
+      }
+      size_left -= chunk_size;
+      buf_idx++;
+    }
+  }
+  return false;
+}
+
 static bool rom_is_pokemon_family(const u8 *rom)
 {
   if (memcmp(&rom[0xA0], "POKEMON", 7) == 0)
@@ -3332,6 +3424,7 @@ GBA_COLD u32 load_gamepak(const struct retro_game_info* info, const char *name,
    gyro_edge = false;
    gyro_offset = gyro_hold = 0;
    backup_type_reset = BACKUP_UNKN;
+   ezflash_sram = false;
    serial_mode = force_serial;
 
    load_game_config_over(game_code);
@@ -3412,6 +3505,11 @@ GBA_COLD u32 load_gamepak(const struct retro_game_info* info, const char *name,
    }
 	
    normalize_blank_backup_for_detected_type();
+
+   /* After the save type is known: a patched cart still reports FLASH1M in
+    * the leftover Nintendo library, but the live routines store SRAM. */
+   if (backup_type_reset == BACKUP_FLASH)
+     ezflash_sram = rom_has_ezflash_sram_patch();
 
    backup_type = backup_type_reset;
    flash_mode = FLASH_BASE_MODE;
