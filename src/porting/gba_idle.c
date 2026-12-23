@@ -70,8 +70,15 @@ uint32_t gba_idle_heads;      /* arrivals at the armed head (REC/icount) */
 
 static int enabled, bug, log_on;
 static uint32_t seq, last_pc = 0xFFFFFFFFu, head = 0xFFFFFFFFu, tail;
+/* Device: keep these at the end of .bss (ld/gba_core.ld .gba_tail_bss).
+ * Mach-O rejects ELF section names, so the host leaves them in plain .bss. */
+#ifndef HOST_BUILD
+#define IDLE_TAIL_BSS __attribute__((section(".gba_tail_bss")))
+#else
+#define IDLE_TAIL_BSS
+#endif
 /* the armed loop's lowest address (a path loop can start below its head) */
-static uint32_t lo __attribute__((section(".gba_tail_bss")));
+static uint32_t lo IDLE_TAIL_BSS;
 static int last_thumb, head_thumb;
 static uint32_t black[NBLACK], black_n, black_hits;
 static uint32_t black_head[NHEADS], black_head_n;
@@ -84,7 +91,7 @@ static int probe_ok;
  * gba_idle_reset for that game; the generic search is off then). In the
  * flash, as the rest of this file's cold code; its state at the end of
  * .bss (nothing moves). */
-#define IDLE_GAME_TAIL __attribute__((section(".gba_tail_bss")))
+#define IDLE_GAME_TAIL IDLE_TAIL_BSS
 typedef int32_t (*idle_game_fn_t)(int32_t cycles, uint32_t flags);
 static idle_game_fn_t game_head_fn IDLE_GAME_TAIL;
 static int idle_on IDLE_GAME_TAIL;   /* gba_idle_enable ran: the skip is on */
@@ -92,7 +99,7 @@ static uint32_t probe_seq, probe_fx, probe_reg[15], probe_mode, probe_flags, fai
 static int32_t probe_cycles;
 /* a calling loop's stack check (idle_stk, below), through a pointer */
 static int idle_stk(int take);
-static int (*idle_stk_fn)(int take) __attribute__((section(".gba_tail_bss")));
+static int (*idle_stk_fn)(int take) IDLE_TAIL_BSS;
 
 static void disarm(void)
 {
@@ -316,7 +323,6 @@ IDLE_RAM static int find_loop(uint32_t pc, int thumb, uint32_t *h, uint32_t *t)
  * allowed. The probe (gba_idle_head) still proves each skip. *h = the first
  * branch target on the path (reached by a jump once a pass: the probe's
  * PC), *l..*t the path's extent. */
-#define IDLE_TAIL_BSS __attribute__((section(".gba_tail_bss")))
 static uint32_t path_pc[MAX_BODY] IDLE_TAIL_BSS, path_tgt[MAX_BODY] IDLE_TAIL_BSS, path_steps IDLE_TAIL_BSS;
 static uint8_t path_taken[MAX_BODY] IDLE_TAIL_BSS;
 /* the path calls a function (walk): set per decode, armed with the loop */

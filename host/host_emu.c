@@ -3,7 +3,16 @@
  * Enough for src/main.c's frame loop: LCD, pad, audio, pacing, text.
  */
 
-#include <valgrind/callgrind.h>   /* GBA_CALLGRIND_FROM: no-ops outside valgrind */
+#if defined(__has_include)
+#  if __has_include(<valgrind/callgrind.h>)
+#    include <valgrind/callgrind.h>
+#  else
+#    define CALLGRIND_ZERO_STATS do { } while (0)
+#    define CALLGRIND_START_INSTRUMENTATION do { } while (0)
+#  endif
+#else
+#  include <valgrind/callgrind.h>   /* GBA_CALLGRIND_FROM: no-ops outside valgrind */
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
