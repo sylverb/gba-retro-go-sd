@@ -28,9 +28,12 @@ void gba_pchist_frame(void);   /* gba_pchist.c, GBA_PCHIST */
 #include "gw_core_bridge.h"
 #endif
 
-uint8_t *odroid_overlay_cache_file_in_flash_relocate(const char *file_path,
-                                                     uint32_t *file_size_p, bool byte_swap,
-                                                     gw_flash_relocate_cb_t relocate_cb);
+/* Relocate lives in gw_flash_alloc.h on the firmware; the vendored core SDK
+ * does not copy that header, so declare the ABI surface we call. B cancels
+ * the "Caching game…" pass and the firmware hot-boots the launcher. */
+uint8_t *odroid_overlay_cache_file_in_flash_relocate_cancellable(
+    const char *file_path, uint32_t *file_size_p, bool byte_swap,
+    gw_flash_relocate_cb_t relocate_cb);
 
 #ifndef HOST_BUILD
 /* Linker symbols from ld/gba_core.ld (sentinel patch ranges). */
@@ -377,8 +380,10 @@ static bool gba_cache_xip_to_flash(void)
     return true;
 #else
     g_xip_size = 0;
-    g_xip_addr = odroid_overlay_cache_file_in_flash_relocate(GBA_XIP_PATH, &g_xip_size, false,
-                                                             &gba_relocate_xip);
+    /* B cancels the "Caching game…" pass and hot-boots the launcher.
+     * Bridge falls back to the non-cancellable slot on old firmware. */
+    g_xip_addr = odroid_overlay_cache_file_in_flash_relocate_cancellable(
+        GBA_XIP_PATH, &g_xip_size, false, &gba_relocate_xip);
     if (g_xip_addr == NULL || g_xip_size == 0) {
         printf("gba: %s missing\n", GBA_XIP_PATH);
         return false;
@@ -1169,7 +1174,9 @@ void app_main_gba(uint8_t load_state, uint8_t start_paused, int8_t save_slot)
      * into "ROM" at 0x080000C4, and flash does not take writes, so the core keeps
      * a RAM shadow of it. Ruby, Sapphire and Emerald all keep time that way. */
     uint32_t rom_size = 0;
-    uint8_t *rom = odroid_overlay_cache_file_in_flash(ACTIVE_FILE->path, &rom_size, false);
+    /* B cancels the "Caching game…" pass and hot-boots the launcher.
+     * Bridge falls back to the non-cancellable slot on old firmware. */
+    uint8_t *rom = odroid_overlay_cache_file_in_flash_cancellable(ACTIVE_FILE->path, &rom_size, false);
     if (rom == NULL || rom_size == 0)
         gba_fatal("Could not cache the ROM in flash", "The cart may be larger than the free flash");
     gba_set_xip_rom(rom, rom_size);

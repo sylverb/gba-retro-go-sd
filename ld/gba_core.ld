@@ -103,7 +103,6 @@ SECTIONS
       build/m4a_hle.o
       build/cheats.o
       build/gba_idle_loop.o
-      build/bilinear.o
       build/gba_rec.o
       build/gba_prof.o
       build/gba_timing.o
@@ -347,7 +346,6 @@ SECTIONS
     build/m4a_hle.o (.text .text*)
     build/cheats.o (.text .text*)
     build/gba_idle_loop.o (.text .text*)
-    build/bilinear.o (.text .text*)
     build/gba_rec.o (.text .text*)
     build/gba_prof.o (.text .text*)
     build/gba_timing.o (.text .text*)

@@ -40,7 +40,6 @@ src/porting/gba_bios_hle.c \
 src/m4a/m4a_hle.c \
 src/m4a/m4a_reverb.c \
 src/m4a/m4a_gpsp.c \
-src/porting/bilinear.c \
 src/hle/gba_hle_table.c \
 src/porting/gba_backup_bank.c
 
@@ -264,6 +263,7 @@ pack: $(TARGET_BIN) $(BUILD_DIR)/gba_core_itcm.bin $(XIP_BIN) $(PAD_LOGO) $(HEAD
 		--segment itcm:__ITCM_CORE_START__:__CORE_ITCM_CODE_END__:__CORE_ITCM_BSS_END__:$(BUILD_DIR)/gba_core_itcm.bin \
 		--core-name "gpSP" \
 		--version "$(CORE_VERSION)" \
+		--nm $(subst objcopy,nm,$(CP)) --objcopy $(CP) \
 		--out $(PACKED_BIN)
 
 all: pack
