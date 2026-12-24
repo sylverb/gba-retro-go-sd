@@ -753,7 +753,8 @@ u32 function_cc read_eeprom(void)
       /* BIOS */                                                              \
       if (address < 0x4000) {                                                 \
         if(reg[REG_PC] >= 0x4000)                                             \
-          value = (u##type)(reg[REG_BUS_VALUE] >> ((address & 0x03) << 3));   \
+          value = (address == 0) ? 0 :                                        \
+            (u##type)(reg[REG_BUS_VALUE] >> ((address & 0x03) << 3));         \
         else                                                                  \
           value = readaddress##type(bios_rom, address & 0x3FFF);              \
       } else {                                                                \
@@ -2504,11 +2505,13 @@ cpu_alert_type dma_transfer(unsigned dma_chan, int *usedcycles)
 
 #define map_rom_entry(type, idx, ptr, mirror_blocks) {                        \
   unsigned mcount;                                                            \
-  for(mcount = 0; mcount < 1024; mcount += (mirror_blocks)) {                 \
+  for(mcount = 0; mcount < 1024 && (idx) + mcount < 1024;                     \
+      mcount += (mirror_blocks)) {                                            \
     memory_map_##type[(0x8000000 / (32 * 1024)) + (idx) + mcount] = (ptr);    \
     memory_map_##type[(0xA000000 / (32 * 1024)) + (idx) + mcount] = (ptr);    \
   }                                                                           \
-  for(mcount = 0; mcount <  512; mcount += (mirror_blocks)) {                 \
+  for(mcount = 0; mcount <  512 && (idx) + mcount < 512;                      \
+      mcount += (mirror_blocks)) {                                            \
     memory_map_##type[(0xC000000 / (32 * 1024)) + (idx) + mcount] = (ptr);    \
   }                                                                           \
 }
@@ -3000,6 +3003,7 @@ static s32 load_gamepak_raw(const char *name)
                              : &gamepak_xip_base[32 * 1024 * phyn];
       map_rom_entry(read, phyn, blkptr, gamepak_file_blocks);
     }
+    map_null(read, 0xD000000, 0xE000000);   /* EEPROM window is not ROM */
     update_gpio_romregs();
     return 0;
   }
@@ -3060,6 +3064,7 @@ static s32 load_gamepak_raw(const char *name)
           u8 *blkptr = &gamepak_mini_rom[32 * 1024 * phyn];
           map_rom_entry(read, phyn, blkptr, map_blocks);
         }
+        map_null(read, 0xD000000, 0xE000000);   /* EEPROM window is not ROM */
         update_gpio_romregs();
 
         gamepak_mirror_1m = false;
@@ -3109,6 +3114,7 @@ static s32 load_gamepak_raw(const char *name)
         map_rom_entry(read, phyn, blkptr, rom_blocks);
       }
     } 
+    map_null(read, 0xD000000, 0xE000000);   /* EEPROM window is not ROM */
 
     return 0;
   }
@@ -3444,8 +3450,6 @@ GBA_COLD u32 load_gamepak(const struct retro_game_info* info, const char *name,
        * a fault on the host, whatever follows in the flash on the device,
        * where a signature there would pick the wrong save type) */
       u32 scan_size = gamepak_xip_base && gamepak_xip_size < gamepak_size ? gamepak_xip_size : gamepak_size;
-      if (scan_size > 1024*1024)
-        scan_size = 1024*1024;
       detect_backup_subcircuit(rom_base, scan_size);
    }
 

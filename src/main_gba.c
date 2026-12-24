@@ -754,6 +754,59 @@ static int gba_audio_pace(void)
     return waited;
 }
 
+/* ------------------------------------------------------- filter effect ---
+ * The firmware's own "图像滤镜" has the two looks every core gets (锐利 and
+ * 柔和) and its menu is fixed there; the two extra GBA looks asked for —
+ * 横屏扫描线 (horizontal scanlines) and 点阵 (LCD dot matrix) — are layered
+ * here on the sharp scaler and picked from a GBA-only entry in the same
+ * settings menu (the core's game_options list is appended to it). The
+ * choice is kept on the SD card so it survives a reboot; default 无. */
+#define GBA_FX_FILE "/data/gba_filter.cfg"
+static uint8_t gba_fx;                 /* GBA_FX_NONE / SCANLINE / DOTMATRIX */
+static const char *const gba_fx_names[] = { "无", "横屏扫描线" };
+static char gba_fx_str[24] = "无";
+
+static void gba_fx_load(void)
+{
+    FILE *f = fopen(GBA_FX_FILE, "rb");
+    if (f) {
+        int c = fgetc(f);
+        fclose(f);
+        gba_fx = (c == '1') ? GBA_FX_SCANLINE : GBA_FX_NONE;
+    }
+#ifdef HOST_BUILD
+    {   /* host test hook: GBA_FX=0|1|2 (no SD card to read the file from) */
+        const char *e = getenv("GBA_FX");
+        if (e)
+            gba_fx = (e[0] == '1') ? GBA_FX_SCANLINE : GBA_FX_NONE;
+    }
+#endif
+    strcpy(gba_fx_str, gba_fx_names[gba_fx]);
+}
+
+static void gba_fx_save(void)
+{
+    FILE *f = fopen(GBA_FX_FILE, "wb");
+    if (f) {
+        fputc('0' + gba_fx, f);
+        fclose(f);
+    }
+    strcpy(gba_fx_str, gba_fx_names[gba_fx]);
+}
+
+static bool gba_fx_cb(odroid_dialog_choice_t *option, odroid_dialog_event_t event,
+                      uint32_t repeat)
+{
+    (void)repeat;
+    if (event == ODROID_DIALOG_PREV || event == ODROID_DIALOG_NEXT) {
+        gba_fx = (gba_fx == GBA_FX_SCANLINE) ? GBA_FX_NONE : GBA_FX_SCANLINE;
+        gba_fx_save();
+    }
+    strcpy(gba_fx_str, gba_fx_names[gba_fx]);
+    strcpy(option->value, gba_fx_names[gba_fx]);
+    return event == ODROID_DIALOG_ENTER;
+}
+
 /* ------------------------------------------------------------------ video --- */
 /* The nearest-neighbour source column for every destination column. It is the same
  * for all 213 rows, so it is computed once per scaling mode instead of doing a
@@ -761,8 +814,21 @@ static int gba_audio_pace(void)
 static uint16_t nn_xmap[LCD_WIDTH];
 static int32_t  nn_xmap_width = -1;
 
+/* The two effects the GBA menu adds on top of the sharp scaler: scanlines and
+ * the dot-matrix grid. This nearest-neighbour path only runs when the scaler's
+ * ring did not fit or the scaling is OFF; it gets the same patterns so an
+ * effect never silently disappears with a different scaling mode. */
+static inline int gba_fx_dark_row(int fx, int y)
+{
+    if (fx == GBA_FX_SCANLINE)
+        return y & 1;
+    if (fx == GBA_FX_DOTMATRIX)
+        return (y % GBA_FX_DOT_PERIOD) == GBA_FX_DOT_PERIOD - 1;
+    return 0;
+}
+
 __attribute__((optimize("unroll-loops")))
-static inline void screen_blit_nn(int32_t dest_width, int32_t dest_height)
+static inline void screen_blit_nn(int32_t dest_width, int32_t dest_height, int fx)
 {
     int w1 = video_frame.width;
     int h1 = video_frame.height;
@@ -812,13 +878,32 @@ static inline void screen_blit_nn(int32_t dest_width, int32_t dest_height)
 
         uint32_t *out32 = (uint32_t *)(row + hpad);
         int pairs = w2 >> 1;
+        int dark_row = gba_fx_dark_row(fx, i);
         for (int j = 0; j < pairs; j++) {
             uint32_t lo = src_row[nn_xmap[j * 2]];
             uint32_t hi = src_row[nn_xmap[j * 2 + 1]];
+            if (fx) {
+                if (fx == GBA_FX_DOTMATRIX) {
+                    if ((j * 2) % GBA_FX_DOT_PERIOD == GBA_FX_DOT_PERIOD - 1)
+                        lo = gba_dim565((uint16_t)lo);
+                    if ((j * 2 + 1) % GBA_FX_DOT_PERIOD == GBA_FX_DOT_PERIOD - 1)
+                        hi = gba_dim565((uint16_t)hi);
+                }
+                if (dark_row) {
+                    lo = gba_dim565((uint16_t)lo);
+                    hi = gba_dim565((uint16_t)hi);
+                }
+            }
             out32[j] = lo | (hi << 16);
         }
-        if (w2 & 1)
-            row[hpad + w2 - 1] = src_row[nn_xmap[w2 - 1]];
+        if (w2 & 1) {
+            uint32_t c = src_row[nn_xmap[w2 - 1]];
+            if (fx == GBA_FX_DOTMATRIX &&
+                ((w2 - 1) % GBA_FX_DOT_PERIOD) == GBA_FX_DOT_PERIOD - 1)
+                c = gba_dim565((uint16_t)c);
+            if (dark_row) c = gba_dim565((uint16_t)c);
+            row[hpad + w2 - 1] = (uint16_t)c;
+        }
 
         for (int j = hpad + w2; j < LCD_WIDTH; j++)
             row[j] = 0;
@@ -846,10 +931,10 @@ static void screen_blit_bilinear(int32_t dest_width)
  * lane + DMA2D row blend (gba_scale.c), the letterbox rows cleared here;
  * the nearest-neighbour scaler when the scaler's ring did not fit. */
 static int gba_scale_ok;
-static void screen_blit_320(int32_t dest_height)
+static void screen_blit_320(int32_t dest_height, int fx)
 {
     if (!gba_scale_ok) {
-        screen_blit_nn(LCD_WIDTH, dest_height);
+        screen_blit_nn(LCD_WIDTH, dest_height, fx);
         return;
     }
     uint16_t *dest = lcd_get_active_buffer();
@@ -859,7 +944,7 @@ static void screen_blit_320(int32_t dest_height)
         memset(dest + (wpad + dest_height) * LCD_WIDTH, 0,
                (size_t)(LCD_HEIGHT - wpad - dest_height) * LCD_WIDTH * sizeof(uint16_t));
     }
-    gba_scale_320((const uint16_t *)video_frame.buffer, dest + wpad * LCD_WIDTH, dest_height);
+    gba_scale_320_fx((const uint16_t *)video_frame.buffer, dest + wpad * LCD_WIDTH, dest_height, fx);
 }
 
 static void blit_emulator(void)
@@ -876,7 +961,9 @@ static void blit_emulator(void)
              scaling == ODROID_DISPLAY_SCALING_OFF  ? "off"
            : scaling == ODROID_DISPLAY_SCALING_FIT  ? "fit"
            : scaling == ODROID_DISPLAY_SCALING_FULL ? "full" : "cust",
-             filtering == ODROID_DISPLAY_FILTER_SOFT ? "soft" : "hard");
+             gba_fx == GBA_FX_SCANLINE  ? "scan"
+           : gba_fx == GBA_FX_DOTMATRIX ? "dot"
+           : filtering == ODROID_DISPLAY_FILTER_SOFT ? "soft" : "hard");
 
     static odroid_display_scaling_t last_scaling = -1;
     if (scaling != last_scaling) {
@@ -886,28 +973,34 @@ static void blit_emulator(void)
 
     /* 240x160 is 3:2. Filling the 240px height would need 360px of width, which
      * the 320px panel does not have — so FIT fills the width instead and letter-
-     * boxes: 320x213. */
+     * boxes: 320x213. The GBA-only effect (menu "滤镜效果") rides on the sharp
+     * scaler: scanlines / dot matrix need the 320-column lane's pixels. */
     switch (scaling) {
     case ODROID_DISPLAY_SCALING_OFF:
-        screen_blit_nn(GBA_WIDTH, GBA_HEIGHT);   /* native, centred */
+        screen_blit_nn(GBA_WIDTH, GBA_HEIGHT, gba_fx);   /* native, centred */
         break;
     case ODROID_DISPLAY_SCALING_FIT:
-        if (filtering == ODROID_DISPLAY_FILTER_SOFT) {
+        if (filtering == ODROID_DISPLAY_FILTER_SOFT && !gba_fx) {
             lcd_clear_active_buffer();           /* bilinear does not fill the borders */
             screen_blit_bilinear(LCD_WIDTH);
+        } else if (filtering == ODROID_DISPLAY_FILTER_OFF) {
+            /* 图像滤镜 = 关闭/无: plain nearest-neighbour, no sharp 3:4 lane */
+            screen_blit_nn(LCD_WIDTH, 213, gba_fx);
         } else {
-            screen_blit_320(213);
+            screen_blit_320(213, gba_fx);
         }
         break;
     case ODROID_DISPLAY_SCALING_FULL:
     case ODROID_DISPLAY_SCALING_CUSTOM:
-        if (filtering == ODROID_DISPLAY_FILTER_SOFT)
+        if (filtering == ODROID_DISPLAY_FILTER_SOFT && !gba_fx)
             screen_blit_bilinear(LCD_WIDTH);
+        else if (filtering == ODROID_DISPLAY_FILTER_OFF)
+            screen_blit_nn(LCD_WIDTH, LCD_HEIGHT, gba_fx);
         else
-            screen_blit_320(LCD_HEIGHT);
+            screen_blit_320(LCD_HEIGHT, gba_fx);
         break;
     default:
-        screen_blit_320(213);
+        screen_blit_320(213, gba_fx);
         break;
     }
 }
@@ -1141,6 +1234,7 @@ void app_main_gba(uint8_t load_state, uint8_t start_paused, int8_t save_slot)
 
     /* The scaler's row ring (gba_scale.c): 3.2 KB of AHB, DMA2D reads it. */
     gba_scale_ok = gba_scale_init();
+    gba_fx_load();
 #ifdef HOST_BUILD
     if (getenv("GBA_NN"))
         gba_scale_ok = 0;              /* host: the nearest-neighbour scaler, for comparisons */
@@ -1323,6 +1417,7 @@ void app_main_gba(uint8_t load_state, uint8_t start_paused, int8_t save_slot)
              * and where its code lives. Then record / replay (gba_rec.c). */
             int rm = gba_rec_mode();
             odroid_dialog_choice_t options[] = {
+                {106, "滤镜效果", gba_fx_str, 1, &gba_fx_cb},
                 {0, "Emu+ppu",  diag_emu_draw_str, -1, NULL},
                 {0, "Emu only", diag_emu_skip_str, -1, NULL},
                 {0, " = PPU",   diag_ppu_str,      -1, NULL},
